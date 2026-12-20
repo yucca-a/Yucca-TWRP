@@ -1,0 +1,7 @@
+{
+  "device": "universal",
+  "series": "universal",
+  "name": "Universal Samsung Qualcomm TWRP Template (S23 / S24 / Fold6)",
+  "artifact_name": "twrp-universal-qcom",
+  "notes": "Single generic Qualcomm Samsung TWRP userspace template based on TeamWin e3q. Grafted onto each target device's stock recovery kernel, DTB, DTBO, lib/modules, and prop.default during Yucca-ROM build."
+}

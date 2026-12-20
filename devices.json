@@ -13,6 +13,24 @@
     }
   },
   "devices": {
+    "universal": {
+      "series": "universal",
+      "platform": "qcom",
+      "name": "Universal Samsung Qualcomm TWRP Template (S23 / S24 / Fold6)",
+      "models": ["SM-S9280", "SM-S9260", "SM-S9210", "SM-S9180", "SM-S9160", "SM-S9110", "SM-F9560"],
+      "default_region": "CHC",
+      "partition": "recovery",
+      "product_name": "e3q",
+      "lunch_target": "twrp_e3q-eng",
+      "artifact_name": "twrp-universal-qcom",
+      "upstream": {
+        "repo": "https://github.com/TeamWin/android_device_samsung_e3q.git",
+        "branch": "android-12.1",
+        "commit": "51ea1ef846cb361cd38c221d29c0c603e4b9ceb7",
+        "target_path": "device/samsung/e3q"
+      },
+      "requires_stock_prebuilt": false
+    },
     "dm1q": {
       "series": "s23",
       "platform": "sm8550",

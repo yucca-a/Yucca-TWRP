@@ -7,7 +7,8 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[1]
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
-EXPECTED_DEVICES = {"dm1q", "dm2q", "dm3q", "e1q", "e2q", "e3q"}
+EXPECTED_DEVICES = {"universal", "dm1q", "dm2q", "dm3q", "e1q", "e2q", "e3q"}
+ARTIFACT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 
 
 def validate(root: Path = ROOT) -> list[str]:
@@ -37,8 +38,11 @@ def validate(root: Path = ROOT) -> list[str]:
             errors.append(f"{dev}: upstream.commit must be a 40-char SHA")
         if info.get("partition") != "recovery":
             errors.append(f"{dev}: expected partition=recovery, got {info.get('partition')!r}")
-        if info.get("lunch_target") != f"twrp_{dev}-eng":
+        product_name = info.get("product_name", dev)
+        if info.get("lunch_target") != f"twrp_{product_name}-eng":
             errors.append(f"{dev}: unexpected lunch_target {info.get('lunch_target')!r}")
+        if "artifact_name" in info and not ARTIFACT_NAME_RE.match(str(info["artifact_name"])):
+            errors.append(f"{dev}: invalid artifact_name {info['artifact_name']!r}")
 
         dev_meta_path = root / "devices" / dev / "device.json"
         if not dev_meta_path.is_file():

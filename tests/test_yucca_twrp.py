@@ -43,11 +43,12 @@ class YuccaTwrpTests(unittest.TestCase):
         self.assertEqual(validate_config.validate(ROOT), [])
 
     def test_select_devices_expands_groups_and_guards_stock_url(self):
+        self.assertEqual(select_devices.select_devices(self.config, "universal")[0], ["universal"])
         self.assertEqual(select_devices.select_devices(self.config, "s23")[0], ["dm1q", "dm2q", "dm3q"])
         self.assertEqual(select_devices.select_devices(self.config, "s24")[0], ["e1q", "e2q", "e3q"])
         self.assertEqual(
             select_devices.select_devices(self.config, "all")[0],
-            ["dm1q", "dm2q", "dm3q", "e1q", "e2q", "e3q"],
+            ["dm1q", "dm2q", "dm3q", "e1q", "e2q", "e3q", "universal"],
         )
         devs, tag = select_devices.select_devices(
             self.config, "e2q", stock_url="https://example.com/recovery.img", tag="twrp-test-1"
@@ -114,6 +115,36 @@ class YuccaTwrpTests(unittest.TestCase):
             sums = sums_out.read_text(encoding="utf-8")
             self.assertIn(f"{expected_sha}  twrp-dm3q.img", sums)
             self.assertIn("twrp-dm3q.img.tar", sums)
+
+            u_img, u_tar, u_sums = package_release.package_device(
+                "universal", rec, t / "out-u", artifact_name="twrp-universal-qcom"
+            )
+            self.assertEqual(u_img.name, "twrp-universal-qcom.img")
+            self.assertEqual(u_tar.name, "twrp-universal-qcom.img.tar")
+            self.assertIn(f"{expected_sha}  twrp-universal-qcom.img", u_sums.read_text(encoding="utf-8"))
+
+    def test_prepare_tree_universal_applies_overlay_fixes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            twrp_root = t / "twrp-src"
+            tree_dir = twrp_root / self.config["devices"]["universal"]["upstream"]["target_path"]
+            tree_dir.mkdir(parents=True)
+            (tree_dir / "BoardConfig.mk").write_text("TW_INCLUDE_CRYPTO := true\n", encoding="utf-8")
+            (tree_dir / "system.prop").write_text("ro.display.series=Samsung S24 Ultra\n", encoding="utf-8")
+
+            prepare_tree.prepare_tree(
+                self.config, "universal", twrp_root, ROOT / "devices",
+                disable_crypto=True, skip_clone=True,
+            )
+            prop = (tree_dir / "system.prop").read_text(encoding="utf-8")
+            self.assertIn("ro.display.series=Samsung Galaxy", prop)
+            self.assertIn("ro.board.platform=qcom", prop)
+            flags = (tree_dir / "recovery/root/system/etc/twrp.flags").read_text(encoding="utf-8")
+            self.assertIn('display="Odm Image"', flags)
+            fstab = (tree_dir / "recovery/root/system/etc/recovery.fstab").read_text(encoding="utf-8")
+            self.assertNotIn("check,,quota", fstab)
+            self.assertIn("vendor\t\t\t\t\t\t/vendor\t\tf2fs", fstab)
+            self.assertIn("TW_INCLUDE_CRYPTO := false", (tree_dir / "BoardConfig.mk").read_text(encoding="utf-8"))
 
     def test_merge_checksums_preserves_existing_entries(self):
         with tempfile.TemporaryDirectory() as tmp:

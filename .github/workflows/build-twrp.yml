@@ -7,8 +7,9 @@ on:
       target:
         description: 目标机型或系列
         type: choice
-        default: s23
+        default: universal
         options:
+          - universal
           - s23
           - s24
           - all
@@ -154,19 +155,31 @@ jobs:
           DEVICE: ${{ matrix.device }}
           ALLOW_MISSING_DEPENDENCIES: 'true'
         run: |
+          LUNCH_TARGET=$(python3 -c "
+          import json, os
+          cfg = json.load(open('devices.json'))['devices'][os.environ['DEVICE']]
+          print(cfg['lunch_target'])
+          ")
           cd "$RUNNER_TEMP/twrp-src"
           source build/envsetup.sh
-          lunch "twrp_${DEVICE}-eng"
+          lunch "$LUNCH_TARGET"
           mka recoveryimage -j"$(nproc)"
 
       - name: Package TWRP artifacts
         env:
           DEVICE: ${{ matrix.device }}
         run: |
-          OUT_IMG="$RUNNER_TEMP/twrp-src/out/target/product/${DEVICE}/recovery.img"
+          read -r PRODUCT_NAME ARTIFACT_NAME <<< "$(python3 -c "
+          import json, os
+          dev = os.environ['DEVICE']
+          cfg = json.load(open('devices.json'))['devices'][dev]
+          print(cfg.get('product_name', dev), cfg.get('artifact_name', f'twrp-{dev}'))
+          ")"
+          OUT_IMG="$RUNNER_TEMP/twrp-src/out/target/product/${PRODUCT_NAME}/recovery.img"
           test -f "$OUT_IMG"
           python3 scripts/package_release.py \
             --device "$DEVICE" \
+            --artifact-name "$ARTIFACT_NAME" \
             --recovery-img "$OUT_IMG" \
             --out-dir "$RUNNER_TEMP/out/${DEVICE}"
 
@@ -211,5 +224,5 @@ jobs:
             python3 scripts/package_release.py --merge-sums "$STAGE"
             gh release create "$TAG" "$STAGE"/* \
               --title "Yucca-TWRP ${TAG}" \
-              --notes "Automated S23/S24 TWRP build (${TAG}). Verify checksums with SHA256SUMS."
+              --notes "Automated Universal Qualcomm template and S23/S24 TWRP build (${TAG}). Verify checksums with SHA256SUMS."
           fi

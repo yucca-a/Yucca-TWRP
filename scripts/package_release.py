@@ -37,7 +37,12 @@ def write_checksums(directory: Path, output: Path | None = None, existing_sums: 
     return output
 
 
-def package_device(device: str, recovery_img: Path, out_dir: Path) -> tuple[Path, Path, Path]:
+def package_device(
+    device: str,
+    recovery_img: Path,
+    out_dir: Path,
+    artifact_name: str | None = None,
+) -> tuple[Path, Path, Path]:
     recovery_img = Path(recovery_img)
     if not recovery_img.is_file():
         raise ValueError(f"Missing recovery image: {recovery_img}")
@@ -45,10 +50,14 @@ def package_device(device: str, recovery_img: Path, out_dir: Path) -> tuple[Path
         if fh.read(8) != b"ANDROID!":
             raise ValueError(f"Invalid recovery image magic in {recovery_img}")
 
+    stem = (artifact_name or f"twrp-{device}").strip()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", stem):
+        raise ValueError(f"Invalid artifact name: {stem!r}")
+
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    img_out = out_dir / f"twrp-{device}.img"
-    tar_out = out_dir / f"twrp-{device}.img.tar"
+    img_out = out_dir / f"{stem}.img"
+    tar_out = out_dir / f"{stem}.img.tar"
     shutil.copyfile(recovery_img, img_out)
     with tarfile.open(tar_out, "w", format=tarfile.GNU_FORMAT) as tar:
         tar.add(img_out, arcname="recovery.img")
@@ -61,6 +70,7 @@ def main():
     p.add_argument("--device")
     p.add_argument("--recovery-img", type=Path)
     p.add_argument("--out-dir", type=Path)
+    p.add_argument("--artifact-name")
     p.add_argument("--merge-sums", type=Path)
     p.add_argument("--existing-sums", type=Path)
     args = p.parse_args()
@@ -71,7 +81,9 @@ def main():
         return
     if not (args.device and args.recovery_img and args.out_dir):
         raise SystemExit("Provide --device, --recovery-img, and --out-dir (or --merge-sums)")
-    img_out, tar_out, sums_out = package_device(args.device, args.recovery_img, args.out_dir)
+    img_out, tar_out, sums_out = package_device(
+        args.device, args.recovery_img, args.out_dir, artifact_name=args.artifact_name
+    )
     print(f"Packaged: {img_out.name}, {tar_out.name}, {sums_out.name}")
 
 

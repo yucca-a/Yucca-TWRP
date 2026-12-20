@@ -1,0 +1,74 @@
+name: Graft TWRP Test Pack
+run-name: Graft TWRP · ${{ inputs.series }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      series:
+        description: 目标系列（all = S23 + S24 + S25 + Fold6）
+        type: choice
+        default: all
+        options:
+          - all
+          - s23
+          - s24
+          - s25
+          - fold6
+      release_tag:
+        description: 预发布测试包 Tag（留空自动生成 grafted-YYYYMMDD，不影响 latest）
+        type: string
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  graft:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools (unpack_bootimg, mkbootimg, lz4, avbtool)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            android-sdk-libsparse-utils mkbootimg liblz4-tool python3-pycryptodome curl
+          curl -fL --retry 3 -o "$RUNNER_TEMP/avbtool" \
+            https://raw.githubusercontent.com/LineageOS/android_external_avb/1119a81aa94fc4f6d9fc22ec19cb58808f9a63f2/avbtool.py
+          echo "fc5332131a907ae22978e16a84fa12a14d277a60d8e2ad77c31a0097dafeb657  $RUNNER_TEMP/avbtool" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/avbtool"
+
+      - name: Download universal TWRP template from latest release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/tpl"
+          gh release download -p twrp-universal-qcom.img -p SHA256SUMS -D "$RUNNER_TEMP/tpl"
+          grep '  twrp-universal-qcom.img$' "$RUNNER_TEMP/tpl/SHA256SUMS" | (cd "$RUNNER_TEMP/tpl" && sha256sum -c -)
+
+      - name: Stream FUS & graft Odin TWRP test packages
+        env:
+          SERIES: ${{ inputs.series }}
+        run: |
+          python3 scripts/graft_twrp.py \
+            --universal-img "$RUNNER_TEMP/tpl/twrp-universal-qcom.img" \
+            --avbtool "$RUNNER_TEMP/avbtool" \
+            --out-dir "$RUNNER_TEMP/grafted-out" \
+            --series "$SERIES"
+          ls -lh "$RUNNER_TEMP/grafted-out"
+
+      - name: Publish prerelease test pack (preserves latest release)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_INPUT: ${{ inputs.release_tag }}
+        run: |
+          TAG="${TAG_INPUT:-grafted-$(date -u +%Y%m%d)}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$RUNNER_TEMP/grafted-out"/* --clobber
+          else
+            gh release create "$TAG" "$RUNNER_TEMP/grafted-out"/* \
+              --prerelease \
+              --title "Grafted TWRP Test Pack (${TAG})" \
+              --notes "Odin AP-slot grafted TWRP test packages (S23 / S24 / Fold6 universal recovery grafting + S25 official vendor_boot v4 grafting). S25 provides separate Decrypted and Encrypted packages."
+          fi

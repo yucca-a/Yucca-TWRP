@@ -142,7 +142,27 @@ jobs:
           TAG: ${{ needs.plan.outputs.tag }}
         run: |
           cd "$RUNNER_TEMP/all-tars"
-          sha256sum *.tar > SHA256SUMS
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release download "$TAG" -R "$GITHUB_REPOSITORY" -p SHA256SUMS -O "$RUNNER_TEMP/prev-SHA256SUMS" || true
+          fi
+          python3 - <<'PY'
+          import hashlib
+          from pathlib import Path
+          prev = Path(r"${{ runner.temp }}/prev-SHA256SUMS")
+          entries = {}
+          if prev.is_file():
+              for line in prev.read_text(encoding="utf-8").splitlines():
+                  parts = line.strip().split()
+                  if len(parts) == 2 and len(parts[0]) == 64:
+                      entries[parts[1]] = parts[0].lower()
+          for tar in sorted(Path(".").glob("*.tar")):
+              with tar.open("rb") as f:
+                  entries[tar.name] = hashlib.file_digest(f, "sha256").hexdigest()
+          Path("SHA256SUMS").write_text(
+              "\n".join(f"{entries[k]}  {k}" for k in sorted(entries)) + "\n",
+              encoding="utf-8",
+          )
+          PY
           cat SHA256SUMS
           if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release upload "$TAG" -R "$GITHUB_REPOSITORY" *.tar SHA256SUMS --clobber

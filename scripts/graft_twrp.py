@@ -140,7 +140,80 @@ def _write_cpio_bytes(data: bytes | bytearray, dest: Path, comp: str) -> None:
             subprocess.run(["lz4", "-l", "-12", "-c"], input=data, stdout=out, check=True)
 
 
-def _patch_fstab(data: bytes, *, avb: bool = False, decrypt: bool = False) -> bytes:
+SYSTEM_ENTRY = re.compile(
+    rb"(?P<prefix>[ \t]*(?P<src>[^#\s]+)[ \t]+(?P<point>/(?:system|product|system_ext|vendor|odm|vendor_dlkm|system_dlkm))[ \t]+)"
+    rb"(?P<fs>ext4|erofs|f2fs)(?P<gap>[ \t]+)(?P<options>\S+)(?P<tail>[ \t]+)"
+    rb"(?P<flags>[^\s#]+)(?P<comment>[ \t]*(?:#[^\r\n]*)?)"
+)
+
+STANDALONE_VENDOR_BOOT_FSTAB_FORMATS = {
+    "system": "",
+    "product": "",
+    "system_ext": "",
+    "vendor": "",
+    "odm": "",
+    "vendor_dlkm": "",
+    "system_dlkm": "",
+}
+
+
+def _complete_system_fstab(data: bytes, preferred: dict[str, str]) -> bytes:
+    """Keep each set of logical fs_mgr alternatives consecutive (erofs + ext4 + f2fs)."""
+    lines = data.split(b"\n")
+    groups: dict = {}
+    for index, line in enumerate(lines):
+        entry = SYSTEM_ENTRY.fullmatch(line.removesuffix(b"\r"))
+        if not entry:
+            continue
+        point_name = entry["point"][1:].decode()
+        if point_name not in preferred:
+            continue
+        flags = set(entry["flags"].split(b","))
+        if b"logical" in flags:
+            scope = flags & {b"first_stage_mount", b"latemount", b"slotselect",
+                             b"slotselect_other", b"recoveryonly"}
+            key = entry["src"], entry["point"], frozenset(scope)
+            groups.setdefault(key, []).append((index, entry))
+
+    for (_, point, _), items in groups.items():
+        template = items[0][1]
+        first = items[0][0]
+        carriage = b"\r" if lines[first].endswith(b"\r") else b""
+        target = preferred.get(point[1:].decode(), "").encode()
+        candidates = []
+        present = set()
+        for index, entry in items:
+            fs = entry["fs"]
+            line = entry[0]
+            modes = entry["options"].split(b",")
+            if fs == target or (fs == b"erofs" and (b"rw" in modes or b"ro" not in modes)):
+                mode = b"ro" if fs == b"erofs" else b"rw"
+                options = b",".join([mode, *(o for o in modes if o not in (b"ro", b"rw"))])
+                line = line[:entry.start("options")] + options + line[entry.end("options"):]
+            candidates.append((fs, line))
+            present.add(fs)
+            lines[index] = None
+        for fs in (b"ext4", b"erofs", b"f2fs"):
+            if fs in present:
+                continue
+            mode = b"rw" if fs == target and fs != b"erofs" else b"ro"
+            options = [o for o in template["options"].split(b",") if o in
+                       (b"nodev", b"nosuid", b"noexec", b"noatime", b"nodiratime", b"relatime",
+                        b"sync", b"dirsync")]
+            if fs != b"erofs" and b"discard" in template["options"].split(b","):
+                options.append(b"discard")
+            flags = [f for f in template["flags"].split(b",") if f not in
+                     (b"checkpoint=fs", b"ext_meta_csum", b"fscompress", b"atgc", b"formattable")]
+            line = (template["prefix"] + fs + template["gap"] + b",".join([mode, *options])
+                    + template["tail"] + b",".join(flags))
+            candidates.append((fs, line))
+        if target:
+            candidates.sort(key=lambda item: item[0] != target)
+        lines[first] = (carriage + b"\n").join(line for _, line in candidates) + carriage
+    return b"\n".join(line for line in lines if line is not None)
+
+
+def _patch_fstab(data: bytes, *, avb: bool = False, decrypt: bool = False, writable: dict[str, str] | None = None) -> bytes:
     def _line(match):
         opts = match[4].split(b",")
         flags = match[6].split(b",")
@@ -165,7 +238,8 @@ def _patch_fstab(data: bytes, *, avb: bool = False, decrypt: bool = False) -> by
             match[1] + match[2] + match[3] + (b",".join(opts) or b"defaults")
             + match[5] + (b",".join(keep) or b"defaults")
         )
-    return re.sub(rb"(?m)^([ \t]*[^#\s]+[ \t]+)(\S+)([ \t]+\S+[ \t]+)(\S+)([ \t]+)([^\s#]+)", _line, data)
+    data = re.sub(rb"(?m)^([ \t]*[^#\s]+[ \t]+)(\S+)([ \t]+\S+[ \t]+)(\S+)([ \t]+)([^\s#]+)", _line, data)
+    return _complete_system_fstab(data, writable) if writable is not None else data
 
 
 def _is_identity_prop(key: bytes) -> bool:
@@ -351,6 +425,8 @@ def graft_vendor_boot(
         rec_path = [p for t, _, p in s_frags if t in {"2", "recovery"}][0]
 
         t_frags = _parse_vendor_ramdisk_fragments(twrp_args)
+        print(f"  [VB] stock fragments: {[(t, n, p.stat().st_size) for t, n, p in s_frags]}", flush=True)
+        print(f"  [VB] twrp  fragments: {[(t, n, p.stat().st_size) for t, n, p in t_frags]}", flush=True)
         t_rec = [p for t, _, p in t_frags if t in {"2", "recovery"}]
         if not t_rec:
             t_rec = [p for t, _, p in t_frags if t not in {"1", "platform"}]
@@ -361,7 +437,9 @@ def graft_vendor_boot(
         patched = []
         for name, fields, data in plat_records[:-1]:
             if Path(name).name.startswith("fstab.") and (fields[1] >> 12) == 8:
-                data = _patch_fstab(data, avb=avb, decrypt=decrypt)
+                data = _patch_fstab(
+                    data, avb=avb, decrypt=decrypt, writable=STANDALONE_VENDOR_BOOT_FSTAB_FORMATS
+                )
             patched.append((name, fields, data))
         patched.append(trailer)
         plat_data = _cpio_pack(patched)

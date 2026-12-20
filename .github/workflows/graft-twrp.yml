@@ -20,24 +20,63 @@ on:
         default: ''
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  graft:
+  plan:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    outputs:
+      targets: ${{ steps.plan.outputs.targets }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - id: plan
+        env:
+          SERIES: ${{ inputs.series }}
+          TAG_INPUT: ${{ inputs.release_tag }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+          from datetime import datetime, timezone
+          groups = {
+              "s23": ["dm1q", "dm2q", "dm3q"],
+              "s24": ["e1q", "e2q", "e3q"],
+              "fold6": ["q6q-chc", "q6q-eux"],
+              "s25": ["pa1q", "pa2q", "pa3q"],
+          }
+          series = os.environ["SERIES"]
+          targets = [t for g in ("s23", "s24", "fold6", "s25") for t in groups[g]] if series == "all" else groups[series]
+          tag = os.environ.get("TAG_INPUT", "").strip() or datetime.now(timezone.utc).strftime("grafted-%Y%m%d")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"targets={json.dumps(targets)}\n")
+              fh.write(f"tag={tag}\n")
+          PY
+
+  graft:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(needs.plan.outputs.targets) }}
+    name: Graft ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install tools (unpack_bootimg, mkbootimg, lz4, avbtool)
+      - name: Install tools (AOSP mkbootimg/unpack_bootimg, lz4, avbtool)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends \
-            android-sdk-libsparse-utils mkbootimg liblz4-tool python3-pycryptodome curl
-          curl -fL --retry 3 -o "$RUNNER_TEMP/avbtool" \
+          sudo apt-get install -y --no-install-recommends liblz4-tool python3-pycryptodome curl git
+          mkdir -p "$RUNNER_TEMP/bin"
+          git clone --depth=1 https://github.com/LineageOS/android_system_tools_mkbootimg.git "$RUNNER_TEMP/mkbootimg-src"
+          chmod +x "$RUNNER_TEMP/mkbootimg-src/mkbootimg.py" "$RUNNER_TEMP/mkbootimg-src/unpack_bootimg.py"
+          ln -sf "$RUNNER_TEMP/mkbootimg-src/mkbootimg.py" "$RUNNER_TEMP/bin/mkbootimg"
+          ln -sf "$RUNNER_TEMP/mkbootimg-src/unpack_bootimg.py" "$RUNNER_TEMP/bin/unpack_bootimg"
+          curl -fL --retry 3 -o "$RUNNER_TEMP/bin/avbtool" \
             https://raw.githubusercontent.com/LineageOS/android_external_avb/1119a81aa94fc4f6d9fc22ec19cb58808f9a63f2/avbtool.py
-          echo "fc5332131a907ae22978e16a84fa12a14d277a60d8e2ad77c31a0097dafeb657  $RUNNER_TEMP/avbtool" | sha256sum -c -
-          chmod +x "$RUNNER_TEMP/avbtool"
+          echo "fc5332131a907ae22978e16a84fa12a14d277a60d8e2ad77c31a0097dafeb657  $RUNNER_TEMP/bin/avbtool" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/bin/avbtool"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
       - name: Download universal TWRP template from latest release
         env:
@@ -47,27 +86,48 @@ jobs:
           gh release download -p twrp-universal-qcom.img -p SHA256SUMS -D "$RUNNER_TEMP/tpl"
           grep '  twrp-universal-qcom.img$' "$RUNNER_TEMP/tpl/SHA256SUMS" | (cd "$RUNNER_TEMP/tpl" && sha256sum -c -)
 
-      - name: Stream FUS & graft Odin TWRP test packages
+      - name: Stream FUS & graft Odin TWRP package
         env:
-          SERIES: ${{ inputs.series }}
+          TARGET: ${{ matrix.target }}
         run: |
           python3 scripts/graft_twrp.py \
             --universal-img "$RUNNER_TEMP/tpl/twrp-universal-qcom.img" \
-            --avbtool "$RUNNER_TEMP/avbtool" \
+            --avbtool avbtool \
             --out-dir "$RUNNER_TEMP/grafted-out" \
-            --series "$SERIES"
+            --target "$TARGET"
           ls -lh "$RUNNER_TEMP/grafted-out"
 
-      - name: Publish prerelease test pack (preserves latest release)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: grafted-${{ matrix.target }}
+          path: ${{ runner.temp }}/grafted-out/*.tar
+          retention-days: 7
+          if-no-files-found: error
+
+  publish:
+    needs: [plan, graft]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/all-tars
+          pattern: grafted-*
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and publish prerelease
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG_INPUT: ${{ inputs.release_tag }}
+          TAG: ${{ needs.plan.outputs.tag }}
         run: |
-          TAG="${TAG_INPUT:-grafted-$(date -u +%Y%m%d)}"
+          cd "$RUNNER_TEMP/all-tars"
+          sha256sum *.tar > SHA256SUMS
+          cat SHA256SUMS
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$RUNNER_TEMP/grafted-out"/* --clobber
+            gh release upload "$TAG" *.tar SHA256SUMS --clobber
           else
-            gh release create "$TAG" "$RUNNER_TEMP/grafted-out"/* \
+            gh release create "$TAG" *.tar SHA256SUMS \
               --prerelease \
               --title "Grafted TWRP Test Pack (${TAG})" \
               --notes "Odin AP-slot grafted TWRP test packages (S23 / S24 / Fold6 universal recovery grafting + S25 official vendor_boot v4 grafting). S25 provides separate Decrypted and Encrypted packages."

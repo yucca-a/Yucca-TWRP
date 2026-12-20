@@ -426,13 +426,19 @@ def main():
     p.add_argument("--avbtool", default="avbtool")
     p.add_argument("--out-dir", type=Path, required=True)
     p.add_argument("--series", default="all", choices=("all", "s23", "s24", "s25", "fold6"))
+    p.add_argument("--target", default="", help="Optional single target key (e.g. dm1q, e2q, q6q-chc, q6q-eux, pa3q)")
     args = p.parse_args()
 
+    target_filter = args.target.strip().lower()
     args.out_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory() as td:
         work = Path(td)
         for series, dev, model, region, label in RECOVERY_TARGETS:
-            if args.series != "all" and series.lower() != args.series:
+            tkey = f"{dev}-{region.lower()}" if dev == "q6q" else dev
+            if target_filter:
+                if target_filter != tkey:
+                    continue
+            elif args.series != "all" and series.lower() != args.series:
                 continue
             print(f"\n=== [{series}] {label} ({dev} / {model} / {region}) ===", flush=True)
             stock = work / f"stock-{dev}-{model}-recovery.img"
@@ -443,8 +449,10 @@ def main():
             pack_tar(out_img, "recovery.img", tar_out)
             print(f"  [OK] {tar_out.name} ({tar_out.stat().st_size / (1 << 20):.1f} MiB, base {ver.split('/')[0]})", flush=True)
 
-        if args.series in ("all", "s25"):
+        if target_filter or args.series in ("all", "s25"):
             for series, dev, model, region, label, url, ref, sha in S25_TARGETS:
+                if target_filter and target_filter != dev:
+                    continue
                 print(f"\n=== [{series}] {label} ({dev} / {model} / {region}) ===", flush=True)
                 twrp_vb = download_verified(url, work / f"official-{dev}.img", sha, referer=ref)
                 stock_vb = work / f"stock-{dev}-{model}-vendor_boot.img"
@@ -462,6 +470,8 @@ def main():
         with p_tar.open("rb") as f:
             h = hashlib.file_digest(f, "sha256").hexdigest()
         lines.append(f"{h}  {p_tar.name}")
+    if not lines:
+        raise SystemExit(f"No matching targets for series={args.series!r} target={args.target!r}")
     (args.out_dir / "SHA256SUMS").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(f"\n[DONE] Built {len(lines)} Odin TWRP packages.", flush=True)
 

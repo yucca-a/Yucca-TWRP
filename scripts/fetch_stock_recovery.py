@@ -187,7 +187,7 @@ def extract_recovery_from_zip_stream(
     total_size: int,
     out_path: Path,
     *,
-    chunk_bytes: int = 8 << 20,
+    chunk_bytes: int = 32 << 20,
     member_name: str = "recovery.img",
 ) -> Path:
     """Stream-extract recovery.img or vendor_boot.img (and .lz4) from a remote ZIP/FUS archive."""
@@ -655,8 +655,23 @@ def fetch_from_fus(model: str, region: str, out_path: Path, *, member_name: str 
     ).decode()
     session.makereq(sl.EP_INIT, init_xml)
 
+    cloud_parsed = urllib.parse.urlsplit(sl.URL_CLOUD)
+    cloud_host = cloud_parsed.hostname
+    cloud_port = cloud_parsed.port or 443
+    cloud_path = cloud_parsed.path or "/"
+    cloud_conn = {"conn": None}
+
+    def drop_conn() -> None:
+        if cloud_conn["conn"] is not None:
+            try:
+                cloud_conn["conn"].close()
+            except Exception:
+                pass
+            cloud_conn["conn"] = None
+
     def refresh_session() -> None:
         nonlocal session, info
+        drop_conn()
         session, info, _ = sl.perform_inform(model, region, fw=fw)
         fresh_init = sl._build_init_xml(
             info["binary_filename"], info["fw_version_full"], info.get("model_type", ""), region, session.nonce or ""
@@ -668,19 +683,37 @@ def fetch_from_fus(model: str, region: str, out_path: Path, *, member_name: str 
         aligned_end = min(total - 1, ((end + 1 + 15) & ~15) - 1)
         is_last = aligned_end == total - 1
         # Samsung FUS cloud rejects percent-encoded slashes (%2F) with HTTP 404.
-        query = f"file={full_path}"
+        target_uri = f"{cloud_path}?file={full_path}"
+        expected_len = aligned_end - aligned_start + 1
         for attempt in range(4):
             headers = {
                 "Authorization": session._auth_header(cloud=True),
                 "User-Agent": sl.USER_AGENT,
                 "Range": f"bytes={aligned_start}-{aligned_end}",
+                "Connection": "keep-alive",
             }
-            req = urllib.request.Request(f"{sl.URL_CLOUD}?{query}", headers=headers, method="GET")
+            if getattr(session, "cookie", None):
+                headers["Cookie"] = session.cookie
             try:
-                with session.opener.open(req, timeout=60) as resp:
-                    if resp.status != 206:
-                        raise RuntimeError(f"FUS returned HTTP {resp.status} for range {aligned_start}-{aligned_end}")
-                    raw = resp.read()
+                if cloud_conn["conn"] is None:
+                    cloud_conn["conn"] = http.client.HTTPSConnection(cloud_host, cloud_port, timeout=60)
+                cloud_conn["conn"].request("GET", target_uri, headers=headers)
+                resp = cloud_conn["conn"].getresponse()
+                if resp.status != 206:
+                    code = resp.status
+                    resp.read()
+                    drop_conn()
+                    if attempt == 3 or code not in {400, 401, 403, 408, 429, 500, 502, 503, 504}:
+                        raise RuntimeError(f"FUS returned HTTP {code} for range {aligned_start}-{aligned_end}")
+                    time.sleep(0.5 * (attempt + 1))
+                    refresh_session()
+                    continue
+                raw = resp.read()
+                if resp.will_close:
+                    drop_conn()
+                if len(raw) != expected_len:
+                    drop_conn()
+                    raise EOFError(f"Short FUS read: got {len(raw)}, expected {expected_len}")
                 plain = AES.new(key, AES.MODE_ECB).decrypt(raw)
                 if is_last and plain:
                     pad = plain[-1]
@@ -689,21 +722,18 @@ def fetch_from_fus(model: str, region: str, out_path: Path, *, member_name: str 
                 lead = start - aligned_start
                 want = min(end - start + 1, max(0, len(plain) - lead))
                 return plain[lead:lead + want], (aligned_start + len(plain) if is_last else total)
-            except urllib.error.HTTPError as err:
-                code = err.code
-                err.close()
-                if attempt == 3 or code not in {400, 401, 403, 408, 429, 500, 502, 503, 504}:
-                    raise
-                time.sleep(0.5 * (attempt + 1))
-                refresh_session()
             except (OSError, EOFError, urllib.error.URLError, http.client.HTTPException, RuntimeError):
+                drop_conn()
                 if attempt == 3:
                     raise
                 time.sleep(0.5 * (attempt + 1))
                 refresh_session()
         raise RuntimeError("FUS Range retries exhausted")
 
-    return extract_recovery_from_zip_stream(read_plain, total, out_path, member_name=member_name)
+    try:
+        return extract_recovery_from_zip_stream(read_plain, total, out_path, member_name=member_name)
+    finally:
+        drop_conn()
 
 
 def fetch_from_url(url: str, out_path: Path) -> Path:

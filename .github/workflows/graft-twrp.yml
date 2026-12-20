@@ -18,6 +18,10 @@ on:
         description: 预发布测试包 Tag（留空自动生成 grafted-YYYYMMDD，不影响 latest）
         type: string
         default: ''
+      publish_run_id:
+        description: 可选：直接复用指定 run ID 的已有产物发布（跳过重新拉取）
+        type: string
+        default: ''
 
 permissions:
   contents: read
@@ -33,6 +37,7 @@ jobs:
         env:
           SERIES: ${{ inputs.series }}
           TAG_INPUT: ${{ inputs.release_tag }}
+          PUBLISH_RUN_ID: ${{ inputs.publish_run_id }}
         run: |
           python3 - <<'PY'
           import json, os
@@ -44,7 +49,8 @@ jobs:
               "s25": ["pa1q", "pa2q", "pa3q"],
           }
           series = os.environ["SERIES"]
-          targets = [t for g in ("s23", "s24", "fold6", "s25") for t in groups[g]] if series == "all" else groups[series]
+          pub_id = os.environ.get("PUBLISH_RUN_ID", "").strip()
+          targets = [] if pub_id else ([t for g in ("s23", "s24", "fold6", "s25") for t in groups[g]] if series == "all" else groups[series])
           tag = os.environ.get("TAG_INPUT", "").strip() or datetime.now(timezone.utc).strftime("grafted-%Y%m%d")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
               fh.write(f"targets={json.dumps(targets)}\n")
@@ -53,6 +59,7 @@ jobs:
 
   graft:
     needs: plan
+    if: inputs.publish_run_id == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
@@ -106,15 +113,28 @@ jobs:
 
   publish:
     needs: [plan, graft]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && (needs.graft.result == 'success' || needs.graft.result == 'skipped') }}
     runs-on: ubuntu-24.04
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/download-artifact@v4
+        if: inputs.publish_run_id == ''
         with:
           path: ${{ runner.temp }}/all-tars
           pattern: grafted-*
           merge-multiple: true
+
+      - name: Download artifacts from previous run
+        if: inputs.publish_run_id != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PUBLISH_RUN_ID: ${{ inputs.publish_run_id }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/dl" "$RUNNER_TEMP/all-tars"
+          gh run download "$PUBLISH_RUN_ID" -R "$GITHUB_REPOSITORY" -D "$RUNNER_TEMP/dl"
+          find "$RUNNER_TEMP/dl" -name '*.tar' -exec mv {} "$RUNNER_TEMP/all-tars/" \;
 
       - name: Generate SHA256SUMS and publish prerelease
         env:
@@ -124,10 +144,10 @@ jobs:
           cd "$RUNNER_TEMP/all-tars"
           sha256sum *.tar > SHA256SUMS
           cat SHA256SUMS
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" *.tar SHA256SUMS --clobber
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" -R "$GITHUB_REPOSITORY" *.tar SHA256SUMS --clobber
           else
-            gh release create "$TAG" *.tar SHA256SUMS \
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" *.tar SHA256SUMS \
               --prerelease \
               --title "Grafted TWRP Test Pack (${TAG})" \
               --notes "Odin AP-slot grafted TWRP test packages (S23 / S24 / Fold6 universal recovery grafting + S25 official vendor_boot v4 grafting). S25 provides separate Decrypted and Encrypted packages."

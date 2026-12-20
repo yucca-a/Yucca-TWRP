@@ -218,6 +218,26 @@ class YuccaTwrpTests(unittest.TestCase):
             self.assertEqual(out.read_bytes(), recovery_raw)
         self.assertLess(bytes_read, len(zbytes) // 2)
 
+    def test_bifrost_auth_override_wires_modern_inform_xml(self):
+        class DummySession:
+            pass
+
+        class DummySL:
+            FusSession = DummySession
+            EP_NONCE = "nonce"
+            EP_INIT = "init"
+            URL_BASE = "https://example.invalid/"
+            _build_inform_xml = None
+
+        fetch_stock_recovery._use_bifrost_auth(DummySL)
+        xml = DummySL._build_inform_xml("S9260ZCS6DZK2/S9260CHC6DZK2/S9260ZCS6DZK1/S9260ZCS6DZK2", "SM-S9260", "CHC", "0123456789abcdef")
+        text = xml.decode("utf-8")
+        self.assertIn("CLIENT_LANGUAGE", text)
+        self.assertIn("LOGIC_CHECK", text)
+        self.assertIn("SM-S9260", text)
+        self.assertIs(DummySession._auth_header, fetch_stock_recovery._bifrost_auth_header)
+        self.assertIs(DummySession._post, fetch_stock_recovery._bifrost_post)
+
 
 if __name__ == "__main__":
     unittest.main()

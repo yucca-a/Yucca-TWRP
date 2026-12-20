@@ -447,6 +447,185 @@ def _latest_fus_version(model: str, region: str) -> str:
     return "/".join(parts)
 
 
+def _parse_fus_status(payload: bytes) -> str:
+    try:
+        root = ET.fromstring(payload)
+    except ET.ParseError:
+        return ""
+    results = root.find("./FUSBody/Results")
+    return (results.findtext("Status") or "").strip() if results is not None else ""
+
+
+def _xml_escape(value: str) -> str:
+    return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace('"', "&quot;")
+
+
+def _sl_logic_check(value: str, nonce: str) -> str:
+    return "" if len(value) < 16 else "".join(value[ord(char) & 15] for char in nonce)
+
+
+def _modern_inform_xml(fw: str, model: str, region: str, nonce: str, imei: str = "") -> bytes:
+    fields = [
+        ("CmdID", "1", False),
+        ("REQUEST_TYPE", "2", True),
+        ("BINARY_SW_VERSION", fw, True),
+        ("DEVICE_SN_NUMBER", "", True),
+        ("BINARY_LOCAL_CODE", region, True),
+        ("BINARY_MODEL_NAME", model, True),
+        ("ACCESS_MODE", "1", True),
+        ("BINARY_NATURE", "1", True),
+        ("LOGIC_CHECK", _sl_logic_check(fw, nonce), True),
+    ]
+    put = "".join(
+        f"<{name}>{'<Data>' + _xml_escape(value) + '</Data>' if data else _xml_escape(value)}</{name}>"
+        for name, value, data in fields
+    )
+    put += "<CLIENT_LANGUAGE><Type>String</Type><Type>ISO 3166-1-alpha-3</Type><Data>1033</Data></CLIENT_LANGUAGE>"
+    get = "<Get><CmdID>2</CmdID><BINARY_SW_VERSION/></Get>"
+    if region == "EUX":
+        put += "<DEVICE_CC_CODE><Data>DE</Data></DEVICE_CC_CODE><MCC_NUM><Data>262</Data></MCC_NUM><MNC_NUM><Data>01</Data></MNC_NUM>"
+    elif region == "EUY":
+        put += "<DEVICE_CC_CODE><Data>RS</Data></DEVICE_CC_CODE><MCC_NUM><Data>220</Data></MCC_NUM><MNC_NUM><Data>01</Data></MNC_NUM>"
+    return (
+        f"<FUSMsg><FUSHdr><ProtoVer>1.0</ProtoVer><SessionID>0</SessionID><MsgID>1</MsgID></FUSHdr>"
+        f"<FUSBody><Put>{put}</Put>{get}</FUSBody></FUSMsg>"
+    ).encode()
+
+
+def _bifrost_auth_header(session, cloud: bool) -> str:
+    nonce = session.enc_nonce if cloud else session.nonce
+    return f'FUS nonce="{nonce}", signature="{session.auth}", nc="", type="", realm=""'
+
+
+def _bifrost_cookie_headers(session) -> dict[str, str]:
+    jar = getattr(session, "cj", ())
+    values = {
+        cookie.name: cookie.value for cookie in jar
+        if cookie.name in {"JSESSIONID", "SESSION"} and cookie.value
+    }
+    value = ";".join(f"{name}={values[name]}" for name in ("JSESSIONID", "SESSION") if name in values)
+    return {"Cookie": value, "Set-Cookie": value} if value else {}
+
+
+def _bifrost_absorb_headers(session, response, sl) -> None:
+    nonce = response.headers.get("NONCE") or response.headers.get("nonce")
+    if nonce:
+        if len(nonce) < 16:
+            raise RuntimeError("FUS returned a truncated nonce")
+        auth = sl._decrypt_nonce(nonce)
+        session.enc_nonce, session.nonce, session.auth = nonce, nonce, auth
+
+
+def _bifrost_post(session, url: str, body: str, *, cloud: bool):
+    data = body.encode("utf-8") if body else b""
+    headers = {
+        "Authorization": _bifrost_auth_header(session, cloud),
+        "User-Agent": "SMART 2.0",
+        "Content-Length": str(len(data)),
+        **_bifrost_cookie_headers(session),
+    }
+    request = urllib.request.Request(url, data=data, headers=headers, method="POST")
+    try:
+        response = session.opener.open(request, timeout=60)
+    except urllib.error.HTTPError as error:
+        session._absorb_response_headers(error)
+        raise
+    with response:
+        session._absorb_response_headers(response)
+        return response.read(), dict(response.headers)
+
+
+def _refresh_logic_check(body: str, nonce: str) -> str:
+    try:
+        root = ET.fromstring(body)
+    except ET.ParseError:
+        return body
+    put = root.find("./FUSBody/Put")
+    if put is None:
+        return body
+    logic = put.find("./LOGIC_CHECK/Data")
+    if logic is None:
+        return body
+    modern_filename = put.findtext("./BINARY_NAME/Data")
+    legacy_filename = put.findtext("./BINARY_FILE_NAME/Data")
+    if modern_filename:
+        value = modern_filename[-25:-9]
+    elif legacy_filename:
+        value = legacy_filename.split(".", 1)[0][-16:]
+    else:
+        value = put.findtext("./BINARY_SW_VERSION/Data") or put.findtext("./DEVICE_FW_VERSION/Data")
+    if value is not None:
+        logic.text = _sl_logic_check(value, nonce)
+    return ET.tostring(root, encoding="unicode")
+
+
+def _bifrost_make_req(session, endpoint: str, body: str, sl) -> bytes:
+    if not session.enc_nonce and endpoint != sl.EP_NONCE:
+        session.generate_nonce()
+    url = sl.URL_BASE + endpoint
+    for attempt in range(2):
+        previous_nonce = session.enc_nonce
+        body = _refresh_logic_check(body, session.nonce)
+        try:
+            payload, _ = session._post(url, body, cloud=False)
+        except urllib.error.HTTPError as error:
+            if endpoint == sl.EP_NONCE:
+                if (
+                    error.code == 401
+                    and session.enc_nonce != previous_nonce
+                    and session.enc_nonce
+                    and session.auth
+                ):
+                    try:
+                        return error.read()
+                    finally:
+                        error.close()
+                error.close()
+                raise
+            error.close()
+            if error.code != 401 or attempt:
+                raise
+            if not session.enc_nonce or session.enc_nonce == previous_nonce:
+                session.generate_nonce()
+            continue
+        status = _parse_fus_status(payload)
+        if status != "401":
+            if endpoint == getattr(sl, "EP_INIT", None) and status not in {"", "0", "200", "S00"}:
+                raise RuntimeError(f"FUS initialization returned status {status}")
+            return payload
+        if (
+            endpoint == sl.EP_NONCE
+            and session.enc_nonce != previous_nonce
+            and session.enc_nonce
+            and session.auth
+        ):
+            return payload
+        if endpoint == sl.EP_NONCE:
+            raise RuntimeError("FUS nonce request was rejected without a fresh signed nonce")
+        if attempt:
+            raise RuntimeError(f"FUS returned status 401 for {endpoint} after nonce refresh")
+        if not session.enc_nonce or session.enc_nonce == previous_nonce:
+            session.generate_nonce()
+    raise RuntimeError(f"FUS request failed: {endpoint}")
+
+
+def _bifrost_generate_nonce(session, sl) -> None:
+    previous = session.enc_nonce
+    _bifrost_make_req(session, sl.EP_NONCE, "", sl)
+    if not session.enc_nonce or not session.auth or session.enc_nonce == previous:
+        raise RuntimeError("FUS did not return a fresh signed nonce")
+
+
+def _use_bifrost_auth(sl) -> None:
+    """Apply Bifrost-compatible headers, cookies, XML, and nonce-refresh behavior."""
+    sl.FusSession._auth_header = _bifrost_auth_header
+    sl.FusSession._post = _bifrost_post
+    sl.FusSession._absorb_response_headers = lambda session, response: _bifrost_absorb_headers(session, response, sl)
+    sl.FusSession.generate_nonce = lambda session: _bifrost_generate_nonce(session, sl)
+    sl.FusSession.makereq = lambda session, endpoint, body="": _bifrost_make_req(session, endpoint, body, sl)
+    sl._build_inform_xml = _modern_inform_xml
+
+
 def fetch_from_fus(model: str, region: str, out_path: Path) -> Path:
     AES = _ensure_crypto_aes()
     fus_dir = Path(__file__).resolve().parent / "fus"
@@ -454,6 +633,7 @@ def fetch_from_fus(model: str, region: str, out_path: Path) -> Path:
         sys.path.insert(0, str(fus_dir))
     import samloader_lite as sl
 
+    _use_bifrost_auth(sl)
     fw = _latest_fus_version(model, region)
     print(f"Latest FUS firmware for {model}/{region}: {fw}", flush=True)
     session, info, _ = sl.perform_inform(model, region, fw=fw)
@@ -472,18 +652,27 @@ def fetch_from_fus(model: str, region: str, out_path: Path) -> Path:
     ).decode()
     session.makereq(sl.EP_INIT, init_xml)
 
+    def refresh_session() -> None:
+        nonlocal session, info
+        session, info, _ = sl.perform_inform(model, region, fw=fw)
+        fresh_init = sl._build_init_xml(
+            info["binary_filename"], info["fw_version_full"], info.get("model_type", ""), region, session.nonce or ""
+        ).decode()
+        session.makereq(sl.EP_INIT, fresh_init)
+
     def read_plain(start: int, end: int) -> tuple[bytes, int]:
         aligned_start = start & ~15
         aligned_end = min(total - 1, ((end + 1 + 15) & ~15) - 1)
         is_last = aligned_end == total - 1
-        query = urllib.parse.urlencode({"file": full_path})
-        headers = {
-            "Authorization": session._auth_header(cloud=True),
-            "User-Agent": "SMART 2.0",
-            "Range": f"bytes={aligned_start}-{aligned_end}",
-        }
-        req = urllib.request.Request(f"{sl.URL_CLOUD}?{query}", headers=headers, method="GET")
+        # Samsung FUS cloud rejects percent-encoded slashes (%2F) with HTTP 404.
+        query = f"file={full_path}"
         for attempt in range(4):
+            headers = {
+                "Authorization": session._auth_header(cloud=True),
+                "User-Agent": sl.USER_AGENT,
+                "Range": f"bytes={aligned_start}-{aligned_end}",
+            }
+            req = urllib.request.Request(f"{sl.URL_CLOUD}?{query}", headers=headers, method="GET")
             try:
                 with session.opener.open(req, timeout=60) as resp:
                     if resp.status != 206:
@@ -497,10 +686,18 @@ def fetch_from_fus(model: str, region: str, out_path: Path) -> Path:
                 lead = start - aligned_start
                 want = min(end - start + 1, max(0, len(plain) - lead))
                 return plain[lead:lead + want], (aligned_start + len(plain) if is_last else total)
-            except (OSError, EOFError, urllib.error.URLError, http.client.HTTPException):
+            except urllib.error.HTTPError as err:
+                code = err.code
+                err.close()
+                if attempt == 3 or code not in {400, 401, 403, 408, 429, 500, 502, 503, 504}:
+                    raise
+                time.sleep(0.5 * (attempt + 1))
+                refresh_session()
+            except (OSError, EOFError, urllib.error.URLError, http.client.HTTPException, RuntimeError):
                 if attempt == 3:
                     raise
                 time.sleep(0.5 * (attempt + 1))
+                refresh_session()
         raise RuntimeError("FUS Range retries exhausted")
 
     return extract_recovery_from_zip_stream(read_plain, total, out_path)

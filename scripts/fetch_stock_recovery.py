@@ -188,16 +188,19 @@ def extract_recovery_from_zip_stream(
     out_path: Path,
     *,
     chunk_bytes: int = 2 << 20,
+    member_name: str = "recovery.img",
 ) -> Path:
-    """Stream-extract recovery.img (or recovery.img.lz4) from a remote ZIP/FUS archive."""
+    """Stream-extract recovery.img or vendor_boot.img (and .lz4) from a remote ZIP/FUS archive."""
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    want_names = (member_name.lower(), f"{member_name.lower()}.lz4")
+    expected_magic = b"VNDRBOOT" if member_name.lower() == "vendor_boot.img" else b"ANDROID!"
     entries = _parse_zip_cd(read_plain, total_size)
 
-    # Direct recovery.img(.lz4) inside ZIP root (if user passed a recovery-only ZIP)
+    # Direct target image(.lz4) inside ZIP root (if user passed an image-only ZIP)
     for entry in entries:
         base = Path(entry["filename"]).name.lower()
-        if not entry["is_dir"] and base in ("recovery.img", "recovery.img.lz4"):
+        if not entry["is_dir"] and base in want_names:
             lh_off = entry["local_offset"]
             lh, _ = read_plain(lh_off, lh_off + 29)
             lf_name_len, lf_extra_len = struct.unpack_from("<HH", lh, 26)
@@ -219,7 +222,8 @@ def extract_recovery_from_zip_stream(
                     raw_path.unlink(missing_ok=True)
                 else:
                     raw_path.replace(out_path)
-                _validate_recovery_magic(out_path)
+                if out_path.read_bytes()[:8] != expected_magic:
+                    raise ValueError(f"Invalid {member_name} magic in {out_path.name}")
                 return out_path
             finally:
                 raw_path.unlink(missing_ok=True)
@@ -254,7 +258,7 @@ def extract_recovery_from_zip_stream(
                     break
                 ti = tarfile.TarInfo.frombuf(hdr, encoding="utf-8", errors="surrogateescape")
                 padded = (ti.size + 511) & ~511
-                if ti.isfile() and Path(ti.name).name.lower() in ("recovery.img", "recovery.img.lz4"):
+                if ti.isfile() and Path(ti.name).name.lower() in want_names:
                     found_name = Path(ti.name).name
                     with raw_path.open("wb") as fh:
                         cur, rem = data_off + pos + 512, ti.size
@@ -316,12 +320,12 @@ def extract_recovery_from_zip_stream(
                             break
                         ti = tarfile.TarInfo.frombuf(hdr, encoding="utf-8", errors="surrogateescape")
                         padded = (ti.size + 511) & ~511
-                        if ti.isfile() and Path(ti.name).name.lower() in ("recovery.img", "recovery.img.lz4"):
+                        if ti.isfile() and Path(ti.name).name.lower() in want_names:
                             found_name = Path(ti.name).name
                             active_fh = raw_path.open("wb")
                             active_left = ti.size
                         elif Path(ti.name).name.lower().startswith("super.img"):
-                            raise ValueError("Reached super.img before finding recovery.img in AP archive")
+                            raise ValueError(f"Reached super.img before finding {member_name} in AP archive")
                         else:
                             skip = padded
                     if found_name and active_fh is None and not raw_path.is_file():
@@ -335,13 +339,14 @@ def extract_recovery_from_zip_stream(
             raise ValueError(f"Unsupported ZIP compression type {ap['compress_type']}")
 
         if not found_name or not raw_path.is_file():
-            raise ValueError("recovery.img not found inside AP archive")
+            raise ValueError(f"{member_name} not found inside AP archive")
         if found_name.lower().endswith(".lz4"):
             _decompress_lz4(raw_path, out_path)
         else:
             shutil.copyfile(raw_path, out_path)
 
-    _validate_recovery_magic(out_path)
+    if out_path.read_bytes()[:8] != expected_magic:
+        raise ValueError(f"Invalid {member_name} magic in {out_path.name}")
     print(
         f"Extracted {out_path.name} ({out_path.stat().st_size / (1024 ** 2):.1f} MiB) "
         f"after streaming {total_streamed / (1024 ** 2):.1f} MiB of {total_size / (1024 ** 3):.2f} GiB",
@@ -626,7 +631,7 @@ def _use_bifrost_auth(sl) -> None:
     sl._build_inform_xml = _modern_inform_xml
 
 
-def fetch_from_fus(model: str, region: str, out_path: Path) -> Path:
+def fetch_from_fus(model: str, region: str, out_path: Path, *, member_name: str = "recovery.img") -> Path:
     AES = _ensure_crypto_aes()
     fus_dir = Path(__file__).resolve().parent / "fus"
     if str(fus_dir) not in sys.path:
@@ -700,7 +705,7 @@ def fetch_from_fus(model: str, region: str, out_path: Path) -> Path:
                 refresh_session()
         raise RuntimeError("FUS Range retries exhausted")
 
-    return extract_recovery_from_zip_stream(read_plain, total, out_path)
+    return extract_recovery_from_zip_stream(read_plain, total, out_path, member_name=member_name)
 
 
 def fetch_from_url(url: str, out_path: Path) -> Path:

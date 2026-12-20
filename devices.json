@@ -18,6 +18,7 @@
       "platform": "sm8550",
       "name": "Galaxy S23",
       "models": ["SM-S9110", "SM-S911B", "SM-S911N"],
+      "default_region": "CHC",
       "partition": "recovery",
       "lunch_target": "twrp_dm1q-eng",
       "upstream": {
@@ -33,6 +34,7 @@
       "platform": "sm8550",
       "name": "Galaxy S23+",
       "models": ["SM-S9160", "SM-S916B", "SM-S916N"],
+      "default_region": "CHC",
       "partition": "recovery",
       "lunch_target": "twrp_dm2q-eng",
       "upstream": {
@@ -48,6 +50,7 @@
       "platform": "sm8550",
       "name": "Galaxy S23 Ultra",
       "models": ["SM-S9180", "SM-S918B", "SM-S918N"],
+      "default_region": "CHC",
       "partition": "recovery",
       "lunch_target": "twrp_dm3q-eng",
       "upstream": {
@@ -63,6 +66,7 @@
       "platform": "sm8650",
       "name": "Galaxy S24 (Snapdragon)",
       "models": ["SM-S9210", "SM-S921N", "SM-S921U1"],
+      "default_region": "CHC",
       "partition": "recovery",
       "lunch_target": "twrp_e1q-eng",
       "upstream": {
@@ -78,6 +82,7 @@
       "platform": "sm8650",
       "name": "Galaxy S24+ (Snapdragon)",
       "models": ["SM-S9260", "SM-S926N", "SM-S926U1"],
+      "default_region": "CHC",
       "partition": "recovery",
       "lunch_target": "twrp_e2q-eng",
       "derived_from": "e1q",
@@ -94,6 +99,7 @@
       "platform": "sm8650",
       "name": "Galaxy S24 Ultra (Snapdragon)",
       "models": ["SM-S9280", "SM-S928B", "SM-S928N"],
+      "default_region": "CHC",
       "partition": "recovery",
       "lunch_target": "twrp_e3q-eng",
       "upstream": {

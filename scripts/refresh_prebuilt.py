@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""Refresh prebuilt kernel/dtb/dtbo (and optional recovery modules) from stock recovery.img or AP_*.tar."""
+"""Refresh prebuilt kernel/dtb/dtbo and recovery kernel modules from stock recovery.img or AP_*.tar."""
 import argparse
+import gzip
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 
@@ -63,12 +65,86 @@ def _copy_if_exists(src: Path, dst: Path) -> bool:
     return False
 
 
-def refresh_prebuilt(stock_source: Path, device_tree: Path) -> dict[str, str]:
-    """Unpack stock recovery.img and replace matching prebuilt kernel/dtb/dtbo files in device_tree."""
+def _find_unpack_bootimg(twrp_root: Path | None = None) -> list[str]:
+    found = shutil.which("unpack_bootimg")
+    if found:
+        return [found]
+    if twrp_root is not None:
+        candidate = Path(twrp_root) / "system/tools/mkbootimg/unpack_bootimg.py"
+        if candidate.is_file():
+            return [sys.executable, str(candidate)]
+    raise FileNotFoundError("unpack_bootimg not found in PATH or <twrp_root>/system/tools/mkbootimg/unpack_bootimg.py")
+
+
+def _parse_newc_cpio(data: bytes) -> list[tuple[str, int, bytes]]:
+    records = []
+    offset = 0
+    while data[offset:offset + 6] == b"070701":
+        header = data[offset + 6:offset + 110]
+        fields = [int(header[i:i + 8], 16) for i in range(0, 104, 8)]
+        mode, filesize, namesize = fields[1], fields[6], fields[11]
+        start = offset + 110
+        name = data[start:start + namesize - 1].decode("utf-8", errors="surrogateescape")
+        start = (start + namesize + 3) & ~3
+        end = start + filesize
+        if end > len(data):
+            raise ValueError("Truncated CPIO ramdisk")
+        if name == "TRAILER!!!":
+            break
+        records.append((name, mode, data[start:end]))
+        offset = (end + 3) & ~3
+    return records
+
+
+def _decompress_ramdisk(ramdisk_path: Path) -> bytes:
+    raw = ramdisk_path.read_bytes()
+    if raw[:6] == b"070701":
+        return raw
+    if raw[:4] in (b"\x02\x21\x4c\x18", b"\x04\x22\x4d\x18"):
+        return subprocess.check_output(["lz4", "-dc", str(ramdisk_path)])
+    if raw[:2] == b"\x1f\x8b":
+        return gzip.decompress(raw)
+    raise ValueError(f"Unsupported ramdisk compression magic: {raw[:8]!r}")
+
+
+def refresh_modules_from_ramdisk(ramdisk_path: Path, device_tree: Path) -> int:
+    """Replace recovery/root/lib/modules/* with modules extracted from stock recovery ramdisk."""
+    if not ramdisk_path.is_file() or ramdisk_path.stat().st_size == 0:
+        return 0
+    cpio_bytes = _decompress_ramdisk(ramdisk_path)
+    records = _parse_newc_cpio(cpio_bytes)
+    mod_entries = []
+    for name, mode, data in records:
+        norm = name.lstrip("./")
+        if not norm.startswith("lib/modules/"):
+            continue
+        if (mode >> 12) != 8:  # regular files only
+            continue
+        rel = norm[len("lib/modules/"):]
+        if not rel or "/" in rel:
+            continue
+        if rel.endswith(".ko") or rel.startswith("modules."):
+            mod_entries.append((rel, data))
+    if not mod_entries:
+        return 0
+
+    modules_dir = Path(device_tree) / "recovery/root/lib/modules"
+    modules_dir.mkdir(parents=True, exist_ok=True)
+    for existing in list(modules_dir.iterdir()):
+        if existing.is_file() and (existing.name.endswith(".ko") or existing.name.startswith("modules.")):
+            existing.unlink()
+    for rel, data in mod_entries:
+        (modules_dir / rel).write_bytes(data)
+    return len(mod_entries)
+
+
+def refresh_prebuilt(stock_source: Path, device_tree: Path, twrp_root: Path | None = None) -> dict[str, str]:
+    """Unpack stock recovery.img and replace prebuilt kernel/dtb/dtbo and recovery kernel modules."""
     device_tree = Path(device_tree)
     prebuilt_dir = device_tree / "prebuilt"
     prebuilt_dir.mkdir(parents=True, exist_ok=True)
     updated: dict[str, str] = {}
+    unpack_cmd = _find_unpack_bootimg(twrp_root)
 
     with tempfile.TemporaryDirectory(prefix="twrp-prebuilt-") as tmp:
         work = Path(tmp)
@@ -76,7 +152,7 @@ def refresh_prebuilt(stock_source: Path, device_tree: Path) -> dict[str, str]:
         unpacked = work / "unpacked"
         unpacked.mkdir()
         subprocess.run(
-            ["unpack_bootimg", "--boot_img", str(rec_img), "--out", str(unpacked)],
+            [*unpack_cmd, "--boot_img", str(rec_img), "--out", str(unpacked)],
             check=True,
         )
 
@@ -112,6 +188,13 @@ def refresh_prebuilt(stock_source: Path, device_tree: Path) -> dict[str, str]:
                 updated["dtbo"] = "dtbo"
                 break
 
+        # Kernel modules from stock recovery ramdisk (keeps .ko ABI/vermagic aligned with kernel)
+        ramdisk_path = unpacked / "ramdisk"
+        if ramdisk_path.is_file():
+            count = refresh_modules_from_ramdisk(ramdisk_path, device_tree)
+            if count:
+                updated["modules"] = str(count)
+
     if "kernel" not in updated:
         raise ValueError(f"Stock recovery image did not contain a kernel: {stock_source}")
     return updated
@@ -121,8 +204,9 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--stock", type=Path, required=True, help="Stock recovery.img or AP_*.tar[.md5]")
     p.add_argument("--device-tree", type=Path, required=True)
+    p.add_argument("--twrp-root", type=Path, help="Optional TWRP source root for unpack_bootimg.py")
     args = p.parse_args()
-    updated = refresh_prebuilt(args.stock, args.device_tree)
+    updated = refresh_prebuilt(args.stock, args.device_tree, twrp_root=args.twrp_root)
     print("Updated prebuilts:", ", ".join(f"{k}={v}" for k, v in sorted(updated.items())))
 
 

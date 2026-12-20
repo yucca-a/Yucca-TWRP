@@ -155,7 +155,7 @@ def prepare_tree(
     apply_patches(devices_dir / device / "patches", tree_dir)
 
     if stock_prebuilt is not None:
-        refresh_prebuilt(stock_prebuilt, tree_dir)
+        refresh_prebuilt(stock_prebuilt, tree_dir, twrp_root=twrp_root)
 
     # Note: e2q is derived from e1q, so enforce an explicit e2q prebuilt if none was supplied
     overlay_prebuilt = devices_dir / device / "overlay" / "prebuilt"

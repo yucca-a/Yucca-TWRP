@@ -1,19 +1,38 @@
 """Unit tests for Yucca-TWRP scaffolding scripts."""
 import hashlib
+import io
 import json
+import os
 from pathlib import Path
+import subprocess
 import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
+import fetch_stock_recovery
 import package_release
 import prepare_tree
+import refresh_prebuilt
 import select_devices
 import validate_config
+
+
+def _pack_newc_cpio(items: list[tuple[str, bytes, int]]) -> bytes:
+    out = bytearray()
+    for name, data, mode in [*items, ("TRAILER!!!", b"", 0)]:
+        name_b = name.encode("utf-8") + b"\x00"
+        fields = [0, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(name_b), 0]
+        out.extend(b"070701" + b"".join(f"{v:08x}".encode() for v in fields) + name_b)
+        out.extend(bytes(-len(out) % 4))
+        out.extend(data)
+        out.extend(bytes(-len(out) % 4))
+    return bytes(out)
 
 
 class YuccaTwrpTests(unittest.TestCase):
@@ -119,6 +138,85 @@ class YuccaTwrpTests(unittest.TestCase):
                     f"{hashlib.sha256(e3q_payload).hexdigest()}  twrp-e3q.img",
                 ],
             )
+
+    def test_refresh_prebuilt_updates_kernel_dtb_dtbo_and_modules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            dt = t / "device/samsung/e2q"
+            (dt / "prebuilt").mkdir(parents=True)
+            (dt / "prebuilt/Image").write_bytes(b"OLD-KERNEL")
+            (dt / "prebuilt/dtb.img").write_bytes(b"OLD-DTB")
+            mods_dir = dt / "recovery/root/lib/modules"
+            mods_dir.mkdir(parents=True)
+            (mods_dir / "stale.ko").write_bytes(b"STALE")
+
+            stock_rec = t / "recovery.img"
+            stock_rec.write_bytes(b"ANDROID!" + b"\x00" * 1024)
+
+            ramdisk_cpio = _pack_newc_cpio([
+                ("lib/modules/touch.ko", b"NEW-TOUCH-KO", 0o100644),
+                ("lib/modules/modules.load", b"touch.ko\n", 0o100644),
+                ("init", b"INIT", 0o100755),
+            ])
+
+            def fake_run(cmd, check=False, **kwargs):
+                out_dir = Path(cmd[cmd.index("--out") + 1])
+                out_dir.mkdir(parents=True, exist_ok=True)
+                (out_dir / "kernel").write_bytes(b"NEW-KERNEL")
+                (out_dir / "dtb").write_bytes(b"NEW-DTB")
+                (out_dir / "recovery_dtbo").write_bytes(b"NEW-DTBO")
+                (out_dir / "ramdisk").write_bytes(ramdisk_cpio)
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with (
+                patch.object(refresh_prebuilt, "_find_unpack_bootimg", return_value=["unpack_bootimg"]),
+                patch.object(refresh_prebuilt.subprocess, "run", side_effect=fake_run),
+            ):
+                updated = refresh_prebuilt.refresh_prebuilt(stock_rec, dt)
+
+            self.assertEqual(updated["kernel"], "Image")
+            self.assertEqual(updated["dtb"], "dtb.img")
+            self.assertEqual(updated["dtbo"], "dtbo")
+            self.assertEqual(updated["modules"], "2")
+            self.assertEqual((dt / "prebuilt/Image").read_bytes(), b"NEW-KERNEL")
+            self.assertEqual((dt / "prebuilt/dtb.img").read_bytes(), b"NEW-DTB")
+            self.assertEqual((dt / "prebuilt/dtbo").read_bytes(), b"NEW-DTBO")
+            self.assertFalse((mods_dir / "stale.ko").exists())
+            self.assertEqual((mods_dir / "touch.ko").read_bytes(), b"NEW-TOUCH-KO")
+            self.assertEqual((mods_dir / "modules.load").read_bytes(), b"touch.ko\n")
+
+    def test_fetch_stock_recovery_streams_early_stop_before_super(self):
+        recovery_raw = b"ANDROID!" + (b"S9260_RECOVERY_" * 2048)
+        recovery_lz4 = subprocess.check_output(["lz4", "-q", "-1", "-c"], input=recovery_raw)
+        tar_buf = io.BytesIO()
+        with tarfile.open(fileobj=tar_buf, mode="w", format=tarfile.GNU_FORMAT) as tar:
+            for name, data in [
+                ("boot.img", b"BOOT" * 512),
+                ("recovery.img.lz4", recovery_lz4),
+                ("super.img.lz4", os.urandom(4 << 20)),
+            ]:
+                ti = tarfile.TarInfo(name=name)
+                ti.size = len(data)
+                tar.addfile(ti, io.BytesIO(data))
+        zbuf = io.BytesIO()
+        with zipfile.ZipFile(zbuf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+            zf.writestr("AP_S9260_OS16.tar.md5", tar_buf.getvalue())
+        zbytes = zbuf.getvalue()
+
+        bytes_read = 0
+
+        def read_plain(start: int, end: int):
+            nonlocal bytes_read
+            bytes_read += end - start + 1
+            return zbytes[start:end + 1], len(zbytes)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "recovery.img"
+            fetch_stock_recovery.extract_recovery_from_zip_stream(
+                read_plain, len(zbytes), out, chunk_bytes=64 << 10
+            )
+            self.assertEqual(out.read_bytes(), recovery_raw)
+        self.assertLess(bytes_read, len(zbytes) // 2)
 
 
 if __name__ == "__main__":

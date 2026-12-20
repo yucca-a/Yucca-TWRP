@@ -23,9 +23,17 @@ on:
         type: boolean
         default: true
       stock_recovery_url:
-        description: 可选：单机型原厂 recovery.img / AP_*.tar 链接，用于刷新 prebuilt 内核与 DTB
+        description: 可选：单机型原厂 recovery.img / AP_*.tar / 固件 ZIP 链接，仅流式提取 recovery
         type: string
         default: ''
+      refresh_stock_recovery:
+        description: 自动从三星 FUS 流式提取最新原厂 recovery 刷新内核与模块（auto 仅补齐 e2q）
+        type: choice
+        default: auto
+        options:
+          - auto
+          - always
+          - off
       publish_release:
         description: 发布到 GitHub Release（供 Yucca-ROM-Core latest 拉取）
         type: boolean
@@ -85,7 +93,7 @@ jobs:
             git git-lfs gnupg gperf imagemagick lib32ncurses-dev lib32readline-dev \
             lib32z1-dev libelf-dev liblz4-tool libncurses-dev libsdl1.2-dev \
             libssl-dev libxml2 libxml2-utils lzop pngcrush rsync schedtool \
-            squashfs-tools xsltproc zip zlib1g-dev python3 python-is-python3 repo
+            squashfs-tools xsltproc zip zlib1g-dev python3 python-is-python3 python3-pycryptodome repo
 
       - name: Configure git for repo sync
         run: |
@@ -105,14 +113,34 @@ jobs:
           DEVICE: ${{ matrix.device }}
           DISABLE_CRYPTO: ${{ inputs.disable_crypto }}
           STOCK_RECOVERY_URL: ${{ inputs.stock_recovery_url }}
+          REFRESH_STOCK: ${{ inputs.refresh_stock_recovery }}
         run: |
           extra=()
           if [[ "$DISABLE_CRYPTO" == "true" ]]; then
             extra+=(--disable-crypto)
           fi
           if [[ -n "$STOCK_RECOVERY_URL" ]]; then
-            curl -fL --retry 3 -o "$RUNNER_TEMP/stock-recovery-input" "$STOCK_RECOVERY_URL"
-            extra+=(--stock-prebuilt "$RUNNER_TEMP/stock-recovery-input")
+            python3 scripts/fetch_stock_recovery.py \
+              --url "$STOCK_RECOVERY_URL" \
+              --out "$RUNNER_TEMP/stock-recovery.img"
+            extra+=(--stock-prebuilt "$RUNNER_TEMP/stock-recovery.img")
+          else
+            NEED_FUS=$(python3 -c "
+          import json, os
+          cfg = json.load(open('devices.json'))['devices'][os.environ['DEVICE']]
+          mode = os.environ.get('REFRESH_STOCK', 'auto')
+          if mode == 'always' or (mode == 'auto' and cfg.get('requires_stock_prebuilt')):
+              print(cfg['models'][0], cfg.get('default_region', 'CHC'))
+          ")
+            if [[ -n "$NEED_FUS" ]]; then
+              read -r MODEL REGION <<< "$NEED_FUS"
+              echo "Streaming stock recovery.img from Samsung FUS for $MODEL ($REGION)..."
+              python3 scripts/fetch_stock_recovery.py \
+                --model "$MODEL" \
+                --region "$REGION" \
+                --out "$RUNNER_TEMP/stock-recovery.img"
+              extra+=(--stock-prebuilt "$RUNNER_TEMP/stock-recovery.img")
+            fi
           fi
           python3 scripts/prepare_tree.py \
             --config devices.json \

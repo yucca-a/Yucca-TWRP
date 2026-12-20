@@ -1,0 +1,10 @@
+{
+  "device": "e3q",
+  "series": "s24",
+  "platform": "sm8650",
+  "display_name": "Samsung Galaxy S24 Ultra (Snapdragon)",
+  "models": ["SM-S9280", "SM-S928B", "SM-S928N"],
+  "partition": "recovery",
+  "twrp_device_version": "yucca-1",
+  "notes": "Based on TeamWin/android_device_samsung_e3q (Archer3770). Use stock_recovery_url to refresh prebuilt kernel/dtb/dtbo for newer One UI builds."
+}

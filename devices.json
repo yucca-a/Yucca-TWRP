@@ -1,0 +1,108 @@
+{
+  "schema": 1,
+  "twrp_manifest": {
+    "url": "https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git",
+    "branch": "twrp-12.1"
+  },
+  "common": {
+    "qcom_common": {
+      "repo": "https://github.com/TeamWin/android_device_qcom_twrp-common.git",
+      "branch": "android-12.1",
+      "commit": "98506f7919102378c8d52ee7d6a94a867f1b4c55",
+      "target_path": "device/qcom/twrp-common"
+    }
+  },
+  "devices": {
+    "dm1q": {
+      "series": "s23",
+      "platform": "sm8550",
+      "name": "Galaxy S23",
+      "models": ["SM-S9110", "SM-S911B", "SM-S911N"],
+      "partition": "recovery",
+      "lunch_target": "twrp_dm1q-eng",
+      "upstream": {
+        "repo": "https://github.com/TeamWin/android_device_samsung_dm1q.git",
+        "branch": "android-12.1",
+        "commit": "a9d0f3b0c03ed97f589ea1ac493969074deaa67d",
+        "target_path": "device/samsung/dm1q"
+      },
+      "requires_stock_prebuilt": false
+    },
+    "dm2q": {
+      "series": "s23",
+      "platform": "sm8550",
+      "name": "Galaxy S23+",
+      "models": ["SM-S9160", "SM-S916B", "SM-S916N"],
+      "partition": "recovery",
+      "lunch_target": "twrp_dm2q-eng",
+      "upstream": {
+        "repo": "https://github.com/TeamWin/android_device_samsung_dm2q.git",
+        "branch": "android-12.1",
+        "commit": "232967715221f11f8873f1bb9badff96cb98021f",
+        "target_path": "device/samsung/dm2q"
+      },
+      "requires_stock_prebuilt": false
+    },
+    "dm3q": {
+      "series": "s23",
+      "platform": "sm8550",
+      "name": "Galaxy S23 Ultra",
+      "models": ["SM-S9180", "SM-S918B", "SM-S918N"],
+      "partition": "recovery",
+      "lunch_target": "twrp_dm3q-eng",
+      "upstream": {
+        "repo": "https://github.com/TeamWin/android_device_samsung_dm3q.git",
+        "branch": "android-12.1",
+        "commit": "8a490495d13a66fdf3ce5f930af249a5eea5e49a",
+        "target_path": "device/samsung/dm3q"
+      },
+      "requires_stock_prebuilt": false
+    },
+    "e1q": {
+      "series": "s24",
+      "platform": "sm8650",
+      "name": "Galaxy S24 (Snapdragon)",
+      "models": ["SM-S9210", "SM-S921N", "SM-S921U1"],
+      "partition": "recovery",
+      "lunch_target": "twrp_e1q-eng",
+      "upstream": {
+        "repo": "https://github.com/Andy312432/android_device_samsung_sm8650_twrp.git",
+        "branch": "android-12.1",
+        "commit": "afc1212c70371a57b6d46989f7aeea59bf0fe4b5",
+        "target_path": "device/samsung/e1q"
+      },
+      "requires_stock_prebuilt": false
+    },
+    "e2q": {
+      "series": "s24",
+      "platform": "sm8650",
+      "name": "Galaxy S24+ (Snapdragon)",
+      "models": ["SM-S9260", "SM-S926N", "SM-S926U1"],
+      "partition": "recovery",
+      "lunch_target": "twrp_e2q-eng",
+      "derived_from": "e1q",
+      "upstream": {
+        "repo": "https://github.com/Andy312432/android_device_samsung_sm8650_twrp.git",
+        "branch": "android-12.1",
+        "commit": "afc1212c70371a57b6d46989f7aeea59bf0fe4b5",
+        "target_path": "device/samsung/e2q"
+      },
+      "requires_stock_prebuilt": true
+    },
+    "e3q": {
+      "series": "s24",
+      "platform": "sm8650",
+      "name": "Galaxy S24 Ultra (Snapdragon)",
+      "models": ["SM-S9280", "SM-S928B", "SM-S928N"],
+      "partition": "recovery",
+      "lunch_target": "twrp_e3q-eng",
+      "upstream": {
+        "repo": "https://github.com/TeamWin/android_device_samsung_e3q.git",
+        "branch": "android-12.1",
+        "commit": "51ea1ef846cb361cd38c221d29c0c603e4b9ceb7",
+        "target_path": "device/samsung/e3q"
+      },
+      "requires_stock_prebuilt": false
+    }
+  }
+}

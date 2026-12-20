@@ -1,0 +1,10 @@
+{
+  "device": "e1q",
+  "series": "s24",
+  "platform": "sm8650",
+  "display_name": "Samsung Galaxy S24 (Snapdragon)",
+  "models": ["SM-S9210", "SM-S921N", "SM-S921U1"],
+  "partition": "recovery",
+  "twrp_device_version": "yucca-1",
+  "notes": "Based on Andy312432/android_device_samsung_sm8650_twrp (derived from e3q). Use stock_recovery_url to refresh prebuilt Image/dtb/dtbo for newer One UI builds."
+}

@@ -1,0 +1,12 @@
+{
+  "device": "e2q",
+  "series": "s24",
+  "platform": "sm8650",
+  "display_name": "Samsung Galaxy S24+ (Snapdragon)",
+  "models": ["SM-S9260", "SM-S926N", "SM-S926U1"],
+  "partition": "recovery",
+  "derived_from": "e1q",
+  "twrp_device_version": "yucca-1",
+  "requires_stock_prebuilt": true,
+  "notes": "Derived from Andy312432/android_device_samsung_sm8650_twrp (e1q -> e2q). Requires stock e2q recovery.img via stock_recovery_url or devices/e2q/overlay/prebuilt/ before building."
+}

@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+out/
+work/
+twrp-src/
+*.img
+*.img.tar
+*.tar.md5
+*.lz4
+SHA256SUMS

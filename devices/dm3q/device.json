@@ -1,0 +1,10 @@
+{
+  "device": "dm3q",
+  "series": "s23",
+  "platform": "sm8550",
+  "display_name": "Samsung Galaxy S23 Ultra (Snapdragon)",
+  "models": ["SM-S9180", "SM-S918B", "SM-S918N"],
+  "partition": "recovery",
+  "twrp_device_version": "yucca-1",
+  "notes": "Based on TeamWin/android_device_samsung_dm3q (Archer3770). Use stock_recovery_url to refresh prebuilt kernel/dtb/dtbo for newer One UI builds."
+}

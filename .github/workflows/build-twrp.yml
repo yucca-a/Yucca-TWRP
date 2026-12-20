@@ -1,0 +1,187 @@
+name: Build TWRP
+run-name: TWRP · ${{ inputs.target }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 目标机型或系列
+        type: choice
+        default: s23
+        options:
+          - s23
+          - s24
+          - all
+          - dm1q
+          - dm2q
+          - dm3q
+          - e1q
+          - e2q
+          - e3q
+      disable_crypto:
+        description: 禁用加密弹窗（推荐用于解密 Data 版本）
+        type: boolean
+        default: true
+      stock_recovery_url:
+        description: 可选：单机型原厂 recovery.img / AP_*.tar 链接，用于刷新 prebuilt 内核与 DTB
+        type: string
+        default: ''
+      publish_release:
+        description: 发布到 GitHub Release（供 Yucca-ROM-Core latest 拉取）
+        type: boolean
+        default: true
+      release_tag:
+        description: Release tag（留空自动生成 twrp-YYYYMMDD）
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  select:
+    runs-on: ubuntu-24.04
+    outputs:
+      devices: ${{ steps.select.outputs.devices }}
+      tag: ${{ steps.select.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: select
+        env:
+          TARGET: ${{ inputs.target }}
+          STOCK_RECOVERY_URL: ${{ inputs.stock_recovery_url }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          python3 scripts/validate_config.py
+          python3 scripts/select_devices.py --target "$TARGET" --stock-url "$STOCK_RECOVERY_URL" --tag "$RELEASE_TAG"
+
+  build:
+    needs: select
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        device: ${{ fromJSON(needs.select.outputs.devices) }}
+    name: Build ${{ matrix.device }}
+    steps:
+      - uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache curl flex g++-multilib gcc-multilib \
+            git git-lfs gnupg gperf imagemagick lib32ncurses-dev lib32readline-dev \
+            lib32z1-dev libelf-dev liblz4-tool libncurses-dev libsdl1.2-dev \
+            libssl-dev libxml2 libxml2-utils lzop pngcrush rsync schedtool \
+            squashfs-tools xsltproc zip zlib1g-dev python3 python-is-python3 repo
+
+      - name: Configure git for repo sync
+        run: |
+          git config --global user.name "Yucca-TWRP Bot"
+          git config --global user.email "bot@users.noreply.github.com"
+          git config --global color.ui false
+
+      - name: Sync TWRP 12.1 manifest
+        run: |
+          mkdir -p "$RUNNER_TEMP/twrp-src"
+          cd "$RUNNER_TEMP/twrp-src"
+          repo init --depth=1 -u https://github.com/minimal-manifest-twrp/platform_manifest_twrp_aosp.git -b twrp-12.1
+          repo sync -c -j"$(nproc)" --force-sync --no-clone-bundle --no-tags
+
+      - name: Prepare device tree
+        env:
+          DEVICE: ${{ matrix.device }}
+          DISABLE_CRYPTO: ${{ inputs.disable_crypto }}
+          STOCK_RECOVERY_URL: ${{ inputs.stock_recovery_url }}
+        run: |
+          extra=()
+          if [[ "$DISABLE_CRYPTO" == "true" ]]; then
+            extra+=(--disable-crypto)
+          fi
+          if [[ -n "$STOCK_RECOVERY_URL" ]]; then
+            curl -fL --retry 3 -o "$RUNNER_TEMP/stock-recovery-input" "$STOCK_RECOVERY_URL"
+            extra+=(--stock-prebuilt "$RUNNER_TEMP/stock-recovery-input")
+          fi
+          python3 scripts/prepare_tree.py \
+            --config devices.json \
+            --device "$DEVICE" \
+            --twrp-root "$RUNNER_TEMP/twrp-src" \
+            --devices-dir devices \
+            "${extra[@]}"
+
+      - name: Build recoveryimage
+        env:
+          DEVICE: ${{ matrix.device }}
+          ALLOW_MISSING_DEPENDENCIES: 'true'
+        run: |
+          cd "$RUNNER_TEMP/twrp-src"
+          source build/envsetup.sh
+          lunch "twrp_${DEVICE}-eng"
+          mka recoveryimage -j"$(nproc)"
+
+      - name: Package TWRP artifacts
+        env:
+          DEVICE: ${{ matrix.device }}
+        run: |
+          OUT_IMG="$RUNNER_TEMP/twrp-src/out/target/product/${DEVICE}/recovery.img"
+          test -f "$OUT_IMG"
+          python3 scripts/package_release.py \
+            --device "$DEVICE" \
+            --recovery-img "$OUT_IMG" \
+            --out-dir "$RUNNER_TEMP/out/${DEVICE}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: twrp-${{ matrix.device }}
+          path: ${{ runner.temp }}/out/${{ matrix.device }}/*
+          retention-days: 7
+          if-no-files-found: error
+
+  release:
+    needs: [select, build]
+    if: inputs.publish_release
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: ${{ runner.temp }}/artifacts
+          pattern: twrp-*
+          merge-multiple: true
+      - name: Merge SHA256SUMS and publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.select.outputs.tag }}
+        run: |
+          STAGE="$RUNNER_TEMP/release-stage"
+          mkdir -p "$STAGE"
+          cp "$RUNNER_TEMP"/artifacts/*.img "$RUNNER_TEMP"/artifacts/*.img.tar "$STAGE/"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            rm -f "$RUNNER_TEMP/prev-SHA256SUMS"
+            gh release download "$TAG" -p SHA256SUMS -O "$RUNNER_TEMP/prev-SHA256SUMS" || true
+            if [[ -f "$RUNNER_TEMP/prev-SHA256SUMS" ]]; then
+              python3 scripts/package_release.py --merge-sums "$STAGE" --existing-sums "$RUNNER_TEMP/prev-SHA256SUMS"
+            else
+              python3 scripts/package_release.py --merge-sums "$STAGE"
+            fi
+            gh release upload "$TAG" "$STAGE"/* --clobber
+          else
+            python3 scripts/package_release.py --merge-sums "$STAGE"
+            gh release create "$TAG" "$STAGE"/* \
+              --title "Yucca-TWRP ${TAG}" \
+              --notes "Automated S23/S24 TWRP build (${TAG}). Verify checksums with SHA256SUMS."
+          fi

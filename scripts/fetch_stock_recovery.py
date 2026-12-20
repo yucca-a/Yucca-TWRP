@@ -187,7 +187,7 @@ def extract_recovery_from_zip_stream(
     total_size: int,
     out_path: Path,
     *,
-    chunk_bytes: int = 2 << 20,
+    chunk_bytes: int = 8 << 20,
     member_name: str = "recovery.img",
 ) -> Path:
     """Stream-extract recovery.img or vendor_boot.img (and .lz4) from a remote ZIP/FUS archive."""
@@ -324,8 +324,6 @@ def extract_recovery_from_zip_stream(
                             found_name = Path(ti.name).name
                             active_fh = raw_path.open("wb")
                             active_left = ti.size
-                        elif Path(ti.name).name.lower().startswith("super.img"):
-                            raise ValueError(f"Reached super.img before finding {member_name} in AP archive")
                         else:
                             skip = padded
                     if found_name and active_fh is None and not raw_path.is_file():

@@ -251,6 +251,41 @@ def _is_identity_prop(key: bytes) -> bool:
     )
 
 
+YUCCA_VERSION_LABEL = b"YuccaOS \xc2\xb7 3.7.1_12"
+
+
+def _brand_twrp_splash_xml(data: bytes) -> bytes:
+    """Inject YuccaOS splash branding (white Yucca + cyan OS) and clean version string."""
+    out = data
+    if b'name="font_brand"' not in out and b"</resources>" in out:
+        font_tag = b'\t\t<font name="font_brand" filename="RobotoCondensed-Regular.ttf" size="172"/>\n'
+        out = out.replace(b"</resources>", font_tag + b"</resources>", 1)
+    if b"<text>Yucca</text>" not in out and b'resource="splashteamwin"' in out:
+        brand_block = (
+            b'\t\t\t<text color="#FFFFFF">\n'
+            b'\t\t\t\t<font resource="font_brand"/>\n'
+            b'\t\t\t\t<placement x="655" y="1180" placement="1"/>\n'
+            b'\t\t\t\t<text>Yucca</text>\n'
+            b'\t\t\t</text>\n\n'
+            b'\t\t\t<text color="#0090CA">\n'
+            b'\t\t\t\t<font resource="font_brand"/>\n'
+            b'\t\t\t\t<placement x="660" y="1180" placement="0"/>\n'
+            b'\t\t\t\t<text>OS</text>\n'
+            b'\t\t\t</text>\n\n'
+            b'\t\t\t<image>\n'
+            b'\t\t\t\t<image resource="splashteamwin"/>'
+        )
+        out = out.replace(b'\t\t\t<image>\n\t\t\t\t<image resource="splashteamwin"/>', brand_block, 1)
+    out = out.replace(b"Recovery Project %tw_version%", b"Recovery Project 3.7.1_12 \xc2\xb7 YuccaOS")
+    out = out.replace(b"%tw_version%", YUCCA_VERSION_LABEL)
+    return out
+
+
+def _brand_twrp_ui_xml(data: bytes) -> bytes:
+    """Replace upstream maintainer version string in TWRP header bar with YuccaOS."""
+    return data.replace(b"<text>%tw_version%</text>", b"<text>" + YUCCA_VERSION_LABEL + b"</text>")
+
+
 def _unpack_bootimg(image: Path, out_dir: Path) -> list[str]:
     out_dir.mkdir(parents=True, exist_ok=True)
     raw = subprocess.check_output(
@@ -325,14 +360,31 @@ def graft_recovery(
         values[b"ro.product.device"] = device.encode()
         values[b"ro.product.model"] = model.encode()
 
+        zh_cn_data = None
+        en_orig_entry = None
         for idx, (name, fields, data) in enumerate(records):
             if (fields[1] >> 12) == 8 and name in _TARGET_PROP_FILES:
                 lines = [ln for ln in data.splitlines() if not _is_identity_prop(ln.partition(b"=")[0])]
                 records[idx] = (name, fields, b"\n".join([*lines, *(k + b"=" + v for k, v in values.items())]) + b"\n")
-            elif (avb or decrypt) and (fields[1] >> 12) == 8:
-                base = Path(name).name
-                if base == "recovery.fstab" or base.startswith("fstab."):
-                    records[idx] = (name, fields, _patch_fstab(data, avb=avb, decrypt=decrypt))
+            elif (avb or decrypt) and (fields[1] >> 12) == 8 and (Path(name).name == "recovery.fstab" or Path(name).name.startswith("fstab.")):
+                records[idx] = (name, fields, _patch_fstab(data, avb=avb, decrypt=decrypt))
+            elif (fields[1] >> 12) == 8 and name == "twres/splash.xml":
+                records[idx] = (name, fields, _brand_twrp_splash_xml(data))
+            elif (fields[1] >> 12) == 8 and name == "twres/ui.xml":
+                records[idx] = (name, fields, _brand_twrp_ui_xml(data))
+            elif (fields[1] >> 12) == 8 and name == "twres/languages/zh_CN.xml":
+                zh_cn_data = data
+            elif (fields[1] >> 12) == 8 and name == "twres/languages/en.xml":
+                en_orig_entry = (idx, fields, data)
+
+        if zh_cn_data is not None and en_orig_entry is not None:
+            en_idx, en_fields, en_data = en_orig_entry
+            records[en_idx] = ("twres/languages/en.xml", en_fields, zh_cn_data)
+            if not any(r[0] == "twres/languages/en_US.xml" for r in records):
+                next_ino = max((f[0] for _, f, _ in records), default=0) + 1
+                en_us_fields = list(en_fields)
+                en_us_fields[0] = next_ino
+                records.append(("twres/languages/en_US.xml", en_us_fields, en_data))
 
         existing = {r[0] for r in records}
         stock_nodes = {n: (f, d) for n, f, d in stock_records[:-1]}
@@ -547,15 +599,19 @@ def graft_vendor_boot_magiskboot(
         if plat_updates:
             subprocess.run([magiskboot, "cpio", str(stock_plat), *plat_updates], cwd=stock_dir, check=True)
 
-        # 2. Prepare TeamWin recovery.cpio: patch recovery.fstab and trim unused AOSP
+        # 2. Prepare TeamWin recovery.cpio: patch recovery.fstab, apply YuccaOS branding
+        #    (default Simplified Chinese, YuccaOS header & splash), and trim unused AOSP
         #    res/images/* PNGs (~4.3 MiB incompressible; TWRP uses twres/images/) +
-        #    non-EN/ZH language XMLs so pure-LZ4 vendor_boot payload stays well below
-        #    TeamWin's proven ~61.5 MiB S25 ABL ceiling.
+        #    non-EN/ZH language XMLs so pure-LZ4 vendor_boot payload stays ~59.6 MiB (< 61.5 MiB).
         shutil.copyfile(twrp_rec, stock_rec)
         rec_records = list(_cpio_entries(stock_rec.read_bytes()))
         rec_updates = []
         keep_langs = {"en.xml", "zh_CN.xml", "zh_TW.xml"}
         trimmed_count = 0
+        zh_cn_bytes = None
+        en_orig_bytes = None
+        en_mode = 0o644
+        has_en_us = any(r[0] == "twres/languages/en_US.xml" for r in rec_records[:-1])
         for name, fields, data in rec_records[:-1]:
             base = Path(name).name
             if (fields[1] >> 12) == 8 and (base == "recovery.fstab" or base.startswith("fstab.")):
@@ -566,6 +622,27 @@ def graft_vendor_boot_magiskboot(
                     mode = fields[1] & 0o7777
                     rec_updates.append(f"add {mode:o} {name} {item.name}")
                     print(f"  [MB] patched twrp recovery {name} (mode={mode:o})", flush=True)
+            elif (fields[1] >> 12) == 8 and name == "twres/splash.xml":
+                patched = _brand_twrp_splash_xml(data)
+                if patched != data:
+                    item = stock_dir / "yucca-splash.xml"
+                    item.write_bytes(patched)
+                    mode = fields[1] & 0o7777
+                    rec_updates.append(f"add {mode:o} {name} {item.name}")
+                    print("  [MB] branded twres/splash.xml -> YuccaOS", flush=True)
+            elif (fields[1] >> 12) == 8 and name == "twres/ui.xml":
+                patched = _brand_twrp_ui_xml(data)
+                if patched != data:
+                    item = stock_dir / "yucca-ui.xml"
+                    item.write_bytes(patched)
+                    mode = fields[1] & 0o7777
+                    rec_updates.append(f"add {mode:o} {name} {item.name}")
+                    print("  [MB] branded twres/ui.xml -> YuccaOS header", flush=True)
+            elif (fields[1] >> 12) == 8 and name == "twres/languages/zh_CN.xml":
+                zh_cn_bytes = data
+            elif (fields[1] >> 12) == 8 and name == "twres/languages/en.xml":
+                en_orig_bytes = data
+                en_mode = fields[1] & 0o7777
             elif (fields[1] >> 12) == 8 and (
                 name.startswith("res/images/")
                 or name in ("ramdisk-files.sha256sum", "ramdisk-files.txt")
@@ -573,6 +650,15 @@ def graft_vendor_boot_magiskboot(
             ):
                 rec_updates.append(f"rm {name}")
                 trimmed_count += 1
+        if zh_cn_bytes is not None and en_orig_bytes is not None:
+            zh_item = stock_dir / "lang-default-zh_CN.xml"
+            zh_item.write_bytes(zh_cn_bytes)
+            rec_updates.append(f"add {en_mode:o} twres/languages/en.xml {zh_item.name}")
+            if not has_en_us:
+                en_item = stock_dir / "lang-en_US.xml"
+                en_item.write_bytes(en_orig_bytes)
+                rec_updates.append(f"add {en_mode:o} twres/languages/en_US.xml {en_item.name}")
+            print("  [MB] set default TWRP language -> zh_CN (kept en_US.xml)", flush=True)
         if rec_updates:
             subprocess.run([magiskboot, "cpio", str(stock_rec), *rec_updates], cwd=stock_dir, check=True)
             print(f"  [MB] updated twrp recovery.cpio (trimmed {trimmed_count} unused AOSP PNGs/lang XMLs)", flush=True)

@@ -61,19 +61,19 @@ RECOVERY_TARGETS = [
 
 S25_TARGETS = [
     (
-        "S25", "pa1q", "SM-S9310", "CHC", "S25",
+        "S25", "pa1q", "SM-S9310", "TGY", "S25",
         "https://dl.twrp.me/pa1q/twrp-3.7.1_12-3-pa1q.img",
         "https://dl.twrp.me/pa1q/twrp-3.7.1_12-3-pa1q.img.html",
         "b1438284e6a63df974f3ad1aed2622b6f465cb2c9208fb8f8f01d2bd3679594f",
     ),
     (
-        "S25", "pa2q", "SM-S9360", "CHC", "S25Plus",
+        "S25", "pa2q", "SM-S9360", "TGY", "S25Plus",
         "https://dl.twrp.me/pa2q/twrp-3.7.1_12-3-pa2q.img",
         "https://dl.twrp.me/pa2q/twrp-3.7.1_12-3-pa2q.img.html",
         "dfdf9d55650d4fa6d9700101c1041ba105a29b1173c8af78464d2181054c78e3",
     ),
     (
-        "S25", "pa3q", "SM-S9380", "CHC", "S25Ultra",
+        "S25", "pa3q", "SM-S9380", "TGY", "S25Ultra",
         "https://dl.twrp.me/pa3q/twrp-3.7.1_12-3-pa3q.img",
         "https://dl.twrp.me/pa3q/twrp-3.7.1_12-3-pa3q.img.html",
         "99fd467e78152455fc2dd10a3f48939d1eadcc96f5a5476c3b46964db142d0be",

@@ -547,12 +547,15 @@ def graft_vendor_boot_magiskboot(
         if plat_updates:
             subprocess.run([magiskboot, "cpio", str(stock_plat), *plat_updates], cwd=stock_dir, check=True)
 
-        # 2. Prepare TeamWin recovery.cpio: patch recovery.fstab and trim unused languages to stay < 64 MiB pure LZ4
+        # 2. Prepare TeamWin recovery.cpio: patch recovery.fstab and trim unused AOSP
+        #    res/images/* PNGs (~4.3 MiB incompressible; TWRP uses twres/images/) +
+        #    non-EN/ZH language XMLs so pure-LZ4 vendor_boot payload stays well below
+        #    TeamWin's proven ~61.5 MiB S25 ABL ceiling.
         shutil.copyfile(twrp_rec, stock_rec)
         rec_records = list(_cpio_entries(stock_rec.read_bytes()))
         rec_updates = []
         keep_langs = {"en.xml", "zh_CN.xml", "zh_TW.xml"}
-        trimmed_langs = 0
+        trimmed_count = 0
         for name, fields, data in rec_records[:-1]:
             base = Path(name).name
             if (fields[1] >> 12) == 8 and (base == "recovery.fstab" or base.startswith("fstab.")):
@@ -563,12 +566,16 @@ def graft_vendor_boot_magiskboot(
                     mode = fields[1] & 0o7777
                     rec_updates.append(f"add {mode:o} {name} {item.name}")
                     print(f"  [MB] patched twrp recovery {name} (mode={mode:o})", flush=True)
-            elif (fields[1] >> 12) == 8 and "/languages/" in name and base.endswith(".xml") and base not in keep_langs:
+            elif (fields[1] >> 12) == 8 and (
+                name.startswith("res/images/")
+                or name in ("ramdisk-files.sha256sum", "ramdisk-files.txt")
+                or ("/languages/" in name and base.endswith(".xml") and base not in keep_langs)
+            ):
                 rec_updates.append(f"rm {name}")
-                trimmed_langs += 1
+                trimmed_count += 1
         if rec_updates:
             subprocess.run([magiskboot, "cpio", str(stock_rec), *rec_updates], cwd=stock_dir, check=True)
-            print(f"  [MB] updated twrp recovery.cpio (trimmed {trimmed_langs} non-EN/ZH language XMLs)", flush=True)
+            print(f"  [MB] updated twrp recovery.cpio (trimmed {trimmed_count} unused AOSP PNGs/lang XMLs)", flush=True)
 
         # 3. Repack stock vendor_boot.img in-place with magiskboot (pure LZ4, exact stock header/dtb/bootconfig)
         repacked = stock_dir / "patched.img"

@@ -446,22 +446,29 @@ def graft_vendor_boot(
         _write_cpio_bytes(plat_data, plat_path, "lz4")
 
         twrp_rec_raw = twrp_rec_path.read_bytes()
-        # Recompress TWRP recovery ramdisk with lz4 -l -12 (HC) so total vendor_boot
-        # payload stays well under Qualcomm S25 ABL's 64 MiB (67,108,864 B) load buffer.
+        # Recompress TWRP recovery ramdisk with lz4 -l -12 (HC) first; if total vendor_boot
+        # payload still exceeds Qualcomm S25 ABL's 64 MiB load buffer, fall back to gzip -9
+        # on the recovery fragment (Android GKI kernel supports mixed lz4+gzip initramfs).
         twrp_rec_cpio = _read_cpio_bytes(twrp_rec_path)
         twrp_rec_hc = subprocess.check_output(["lz4", "-l", "-12", "-c"], input=twrp_rec_cpio)
         twrp_rec_bytes = twrp_rec_hc if len(twrp_rec_hc) < len(twrp_rec_raw) else twrp_rec_raw
-        print(
-            f"  [VB] recovery ramdisk: {len(twrp_rec_raw)} -> {len(twrp_rec_bytes)} bytes "
-            f"(saved {(len(twrp_rec_raw) - len(twrp_rec_bytes)) / (1 << 20):.2f} MiB)",
-            flush=True,
-        )
         rec_path.write_bytes(twrp_rec_bytes)
 
         cand = work / "vendor_boot.img"
         subprocess.run(["mkbootimg", *stock_args, "--vendor_boot", str(cand)], check=True)
+        abl_limit = (64 << 20) - 65536
+        if cand.stat().st_size >= abl_limit:
+            twrp_rec_gz = gzip.compress(twrp_rec_cpio, compresslevel=9)
+            print(
+                f"  [VB] lz4 payload {cand.stat().st_size / (1 << 20):.2f} MiB >= 64 MiB ABL limit; "
+                f"recompressing recovery ramdisk with gzip -9 ({len(twrp_rec_bytes)} -> {len(twrp_rec_gz)} bytes)",
+                flush=True,
+            )
+            twrp_rec_bytes = twrp_rec_gz
+            rec_path.write_bytes(twrp_rec_bytes)
+            subprocess.run(["mkbootimg", *stock_args, "--vendor_boot", str(cand)], check=True)
         print(f"  [VB] repacked payload size: {cand.stat().st_size} bytes ({cand.stat().st_size / (1 << 20):.2f} MiB)", flush=True)
-        if cand.stat().st_size >= (64 << 20) - 65536:
+        if cand.stat().st_size >= abl_limit:
             raise ValueError(
                 f"Repacked vendor_boot payload ({cand.stat().st_size} bytes) exceeds 64 MiB ABL load limit"
             )

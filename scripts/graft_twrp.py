@@ -633,25 +633,21 @@ def main():
         with tempfile.TemporaryDirectory() as td:
             work = Path(td)
             twrp_vb = download_verified(url, work / "official-pa3q.img", sha, referer=ref)
-            stock_vb = work / "stock-pa3q.img"
-            stream_fus_image(model, region, "vendor_boot.img", stock_vb)
-            grafted_vb = work / "grafted-pa3q.img"
-            graft_vendor_boot(stock_vb, twrp_vb, grafted_vb, args.avbtool, avb=True, decrypt=True)
-            for tag, path in (("STOCK", stock_vb), ("OFFICIAL_TWRP", twrp_vb), ("GRAFTED", grafted_vb)):
-                print(f"\n================ {tag} ({path.stat().st_size} bytes) ================", flush=True)
-                d = work / f"unp_{tag}"
-                info = subprocess.check_output(["unpack_bootimg", "--boot_img", str(path), "--out", str(d)], text=True)
-                print(info, flush=True)
-                mkargs = _unpack_bootimg(path, work / f"mk_{tag}")
-                print("MKBOOTIMG_ARGS:", mkargs, flush=True)
-                for f in sorted(d.iterdir()):
-                    if f.is_file():
-                        head = f.read_bytes()[:16]
-                        print(f"  FILE {f.name}: size={f.stat().st_size} magic={head.hex()}", flush=True)
-                        if f.name == "bootconfig":
-                            print("  BOOTCONFIG:\n" + f.read_text(errors="replace"), flush=True)
-                avb_out = subprocess.run([args.avbtool, "info_image", "--image", str(path)], capture_output=True, text=True)
-                print("AVB_INFO:\n" + avb_out.stdout + avb_out.stderr, flush=True)
+            d = work / "unp"
+            subprocess.check_output(["unpack_bootimg", "--boot_img", str(twrp_vb), "--out", str(d)])
+            rec_cpio = _read_cpio_bytes(d / "vendor_ramdisk01")
+            recs = list(_cpio_entries(rec_cpio))
+            print(f"Total recovery.cpio entries: {len(recs)}, uncompressed={len(rec_cpio)/(1<<20):.2f} MiB", flush=True)
+            by_dir: dict[str, int] = {}
+            for name, fields, data in recs[:-1]:
+                top = "/".join(name.split("/")[:2]) if "/" in name else name
+                by_dir[top] = by_dir.get(top, 0) + len(data)
+            print("=== BY TOP DIR ===", flush=True)
+            for k, v in sorted(by_dir.items(), key=lambda x: -x[1])[:25]:
+                print(f"  {v/(1<<20):6.2f} MiB  {k}", flush=True)
+            print("=== TOP 35 LARGEST FILES ===", flush=True)
+            for name, fields, data in sorted(recs[:-1], key=lambda r: -len(r[2]))[:35]:
+                print(f"  {len(data)/(1<<20):6.2f} MiB  {name}", flush=True)
         return
 
     target_filter = args.target.strip().lower()

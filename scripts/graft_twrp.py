@@ -505,7 +505,34 @@ def main():
     p.add_argument("--out-dir", type=Path, required=True)
     p.add_argument("--series", default="all", choices=("all", "s23", "s24", "s25", "fold6"))
     p.add_argument("--target", default="", help="Optional single target key (e.g. dm1q, e2q, q6q-chc, q6q-eux, pa3q)")
+    p.add_argument("--diagnose-s25", action="store_true", help="Dump detailed header/AVB/ramdisk diff for pa3q")
     args = p.parse_args()
+
+    if args.diagnose_s25:
+        series, dev, model, region, label, url, ref, sha = S25_TARGETS[2]
+        with tempfile.TemporaryDirectory() as td:
+            work = Path(td)
+            twrp_vb = download_verified(url, work / "official-pa3q.img", sha, referer=ref)
+            stock_vb = work / "stock-pa3q.img"
+            stream_fus_image(model, region, "vendor_boot.img", stock_vb)
+            grafted_vb = work / "grafted-pa3q.img"
+            graft_vendor_boot(stock_vb, twrp_vb, grafted_vb, args.avbtool, avb=True, decrypt=True)
+            for tag, path in (("STOCK", stock_vb), ("OFFICIAL_TWRP", twrp_vb), ("GRAFTED", grafted_vb)):
+                print(f"\n================ {tag} ({path.stat().st_size} bytes) ================", flush=True)
+                d = work / f"unp_{tag}"
+                info = subprocess.check_output(["unpack_bootimg", "--boot_img", str(path), "--out", str(d)], text=True)
+                print(info, flush=True)
+                mkargs = _unpack_bootimg(path, work / f"mk_{tag}")
+                print("MKBOOTIMG_ARGS:", mkargs, flush=True)
+                for f in sorted(d.iterdir()):
+                    if f.is_file():
+                        head = f.read_bytes()[:16]
+                        print(f"  FILE {f.name}: size={f.stat().st_size} magic={head.hex()}", flush=True)
+                        if f.name == "bootconfig":
+                            print("  BOOTCONFIG:\n" + f.read_text(errors="replace"), flush=True)
+                avb_out = subprocess.run([args.avbtool, "info_image", "--image", str(path)], capture_output=True, text=True)
+                print("AVB_INFO:\n" + avb_out.stdout + avb_out.stderr, flush=True)
+        return
 
     target_filter = args.target.strip().lower()
     args.out_dir.mkdir(parents=True, exist_ok=True)

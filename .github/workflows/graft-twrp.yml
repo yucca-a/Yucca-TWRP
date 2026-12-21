@@ -14,6 +14,7 @@ on:
           - s24
           - s25
           - fold6
+          - diag-pa3q
       release_tag:
         description: 预发布测试包 Tag（留空自动生成 grafted-YYYYMMDD，不影响 latest）
         type: string
@@ -47,6 +48,7 @@ jobs:
               "s24": ["e1q", "e2q", "e3q"],
               "fold6": ["q6q-chc", "q6q-eux"],
               "s25": ["pa1q", "pa2q", "pa3q"],
+              "diag-pa3q": ["diag-pa3q"],
           }
           series = os.environ["SERIES"]
           pub_id = os.environ.get("PUBLISH_RUN_ID", "").strip()
@@ -97,6 +99,14 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
         run: |
+          if [[ "$TARGET" == "diag-pa3q" ]]; then
+            python3 scripts/graft_twrp.py \
+              --universal-img "$RUNNER_TEMP/tpl/twrp-universal-qcom.img" \
+              --avbtool avbtool \
+              --out-dir "$RUNNER_TEMP/grafted-out" \
+              --diagnose-s25
+            exit 0
+          fi
           python3 scripts/graft_twrp.py \
             --universal-img "$RUNNER_TEMP/tpl/twrp-universal-qcom.img" \
             --avbtool avbtool \
@@ -105,6 +115,7 @@ jobs:
           ls -lh "$RUNNER_TEMP/grafted-out"
 
       - uses: actions/upload-artifact@v4
+        if: matrix.target != 'diag-pa3q'
         with:
           name: grafted-${{ matrix.target }}
           path: ${{ runner.temp }}/grafted-out/*.tar

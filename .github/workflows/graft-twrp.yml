@@ -72,10 +72,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install tools (AOSP mkbootimg/unpack_bootimg, lz4, avbtool)
+      - name: Install tools (AOSP mkbootimg/unpack_bootimg, lz4, avbtool, magiskboot)
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends liblz4-tool python3-pycryptodome curl git
+          sudo apt-get install -y --no-install-recommends liblz4-tool python3-pycryptodome curl git unzip
           mkdir -p "$RUNNER_TEMP/bin"
           git clone --depth=1 https://github.com/LineageOS/android_system_tools_mkbootimg.git "$RUNNER_TEMP/mkbootimg-src"
           chmod +x "$RUNNER_TEMP/mkbootimg-src/mkbootimg.py" "$RUNNER_TEMP/mkbootimg-src/unpack_bootimg.py"
@@ -85,6 +85,11 @@ jobs:
             https://raw.githubusercontent.com/LineageOS/android_external_avb/1119a81aa94fc4f6d9fc22ec19cb58808f9a63f2/avbtool.py
           echo "fc5332131a907ae22978e16a84fa12a14d277a60d8e2ad77c31a0097dafeb657  $RUNNER_TEMP/bin/avbtool" | sha256sum -c -
           chmod +x "$RUNNER_TEMP/bin/avbtool"
+          curl -fL --retry 3 -o "$RUNNER_TEMP/magisk.apk" \
+            https://github.com/topjohnwu/Magisk/releases/download/v31.1/Magisk-v31.1.apk
+          echo "89cefac0a318afa39fb3880c45c87b036c05bc1ebf02a7a715b7f8d7c26ac6e7  $RUNNER_TEMP/magisk.apk" | sha256sum -c -
+          unzip -p "$RUNNER_TEMP/magisk.apk" lib/x86_64/libmagiskboot.so > "$RUNNER_TEMP/bin/magiskboot"
+          chmod +x "$RUNNER_TEMP/bin/magiskboot"
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
       - name: Download universal TWRP template from latest release

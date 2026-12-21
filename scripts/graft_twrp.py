@@ -492,6 +492,66 @@ def graft_vendor_boot(
         shutil.copyfile(cand, out_img)
 
 
+def patch_official_vendor_boot_magiskboot(
+    twrp_vb: Path,
+    out_img: Path,
+    magiskboot: str,
+    *,
+    avb: bool = True,
+    decrypt: bool = True,
+) -> None:
+    """Patch only fstab.* inside TeamWin's official S25 vendor_boot.img using magiskboot.
+
+    Preserves TeamWin's exact verified-booting vendor_boot v4 header, LZ4 ramdisks,
+    DTB, bootconfig, and <64 MiB payload size without mkbootimg/gzip repacking.
+    """
+    with tempfile.TemporaryDirectory() as td:
+        folder = Path(td)
+        code = subprocess.run([magiskboot, "unpack", str(twrp_vb.resolve())], cwd=folder).returncode
+        if code not in (0, 3):
+            raise ValueError(f"magiskboot unpack failed ({code}) for {twrp_vb.name}")
+        cpios = sorted(folder.rglob("*.cpio"))
+        print(f"  [MB] unpacked cpio(s): {[str(p.relative_to(folder)) for p in cpios]}", flush=True)
+        changed = False
+        for cpio in cpios:
+            records = list(_cpio_entries(cpio.read_bytes()))
+            updates = []
+            for name, fields, data in records[:-1]:
+                base = Path(name).name
+                if (fields[1] >> 12) != 8 or not (base.startswith("fstab.") or base == "recovery.fstab"):
+                    continue
+                is_platform_fstab = base.startswith("fstab.")
+                patched = _patch_fstab(
+                    data,
+                    avb=avb,
+                    decrypt=decrypt,
+                    writable=STANDALONE_VENDOR_BOOT_FSTAB_FORMATS if is_platform_fstab else None,
+                )
+                if patched == data:
+                    continue
+                item = folder / f"fstab-{len(updates)}"
+                item.write_bytes(patched)
+                mode = fields[1] & 0o7777
+                updates.append(f"add {mode:o} {name} {item.name}")
+                print(f"  [MB] patched {cpio.relative_to(folder)}:{name} (mode={mode:o})", flush=True)
+            if updates:
+                subprocess.run([magiskboot, "cpio", str(cpio), *updates], cwd=folder, check=True)
+                changed = True
+        if not changed:
+            shutil.copyfile(twrp_vb, out_img)
+            return
+        repacked = folder / "patched.img"
+        subprocess.run([magiskboot, "repack", str(twrp_vb.resolve()), str(repacked)], cwd=folder, check=True)
+        print(
+            f"  [MB] repacked {repacked.stat().st_size} bytes "
+            f"(orig {twrp_vb.stat().st_size} bytes)",
+            flush=True,
+        )
+        if repacked.stat().st_size > twrp_vb.stat().st_size:
+            raise ValueError(f"Patched vendor_boot ({repacked.stat().st_size}) exceeds stock size ({twrp_vb.stat().st_size})")
+        shutil.copyfile(repacked, out_img)
+
+
 def stream_fus_image(model: str, region: str, target_name: str, out_path: Path) -> str:
     """Stream-extract a single image (recovery.img or vendor_boot.img) from Samsung FUS AP tar."""
     ver = fetch_stock_recovery._latest_fus_version(model, region)
@@ -524,6 +584,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--universal-img", type=Path, required=True)
     p.add_argument("--avbtool", default="avbtool")
+    p.add_argument("--magiskboot", default="magiskboot")
     p.add_argument("--out-dir", type=Path, required=True)
     p.add_argument("--series", default="all", choices=("all", "s23", "s24", "s25", "fold6"))
     p.add_argument("--target", default="", help="Optional single target key (e.g. dm1q, e2q, q6q-chc, q6q-eux, pa3q)")
@@ -580,16 +641,16 @@ def main():
             for series, dev, model, region, label, url, ref, sha in S25_TARGETS:
                 if target_filter and target_filter != dev:
                     continue
-                print(f"\n=== [{series}] {label} ({dev} / {model} / {region}) ===", flush=True)
+                print(f"\n=== [{series}] {label} ({dev} / {model} / {region}) [magiskboot official] ===", flush=True)
                 twrp_vb = download_verified(url, work / f"official-{dev}.img", sha, referer=ref)
-                stock_vb = work / f"stock-{dev}-{model}-vendor_boot.img"
-                ver = stream_fus_image(model, region, "vendor_boot.img", stock_vb)
                 for variant, dec in (("Decrypted", True), ("Encrypted", False)):
-                    out_img = work / f"grafted-{dev}-{variant}-vendor_boot.img"
-                    graft_vendor_boot(stock_vb, twrp_vb, out_img, args.avbtool, avb=True, decrypt=dec)
+                    out_img = work / f"patched-{dev}-{variant}-vendor_boot.img"
+                    patch_official_vendor_boot_magiskboot(
+                        twrp_vb, out_img, args.magiskboot, avb=True, decrypt=dec
+                    )
                     tar_out = args.out_dir / f"TWRP-{label}-{dev}-{model}-{variant}-AP-Odin.tar"
                     pack_tar(out_img, "vendor_boot.img", tar_out)
-                    print(f"  [OK] {tar_out.name} ({tar_out.stat().st_size / (1 << 20):.1f} MiB, base {ver.split('/')[0]})", flush=True)
+                    print(f"  [OK] {tar_out.name} ({tar_out.stat().st_size / (1 << 20):.1f} MiB, official 3.7.1_12-3 + magiskboot fstab)", flush=True)
 
     # Write SHA256SUMS for all .tar files
     lines = []

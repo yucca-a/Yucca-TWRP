@@ -492,7 +492,8 @@ def graft_vendor_boot(
         shutil.copyfile(cand, out_img)
 
 
-def patch_official_vendor_boot_magiskboot(
+def graft_vendor_boot_magiskboot(
+    stock_vb: Path,
     twrp_vb: Path,
     out_img: Path,
     magiskboot: str,
@@ -500,55 +501,91 @@ def patch_official_vendor_boot_magiskboot(
     avb: bool = True,
     decrypt: bool = True,
 ) -> None:
-    """Patch only fstab.* inside TeamWin's official S25 vendor_boot.img using magiskboot.
+    """Graft TeamWin's recovery.cpio into stock S25 vendor_boot.img using magiskboot.
 
-    Preserves TeamWin's exact verified-booting vendor_boot v4 header, LZ4 ramdisks,
-    DTB, bootconfig, and <64 MiB payload size without mkbootimg/gzip repacking.
+    Keeps 100% stock S25 platform ramdisk (matching boot.img kernel ABI, patching only
+    fstab.* via magiskboot cpio identically to Yucca-ROM), stock DTB, stock bootconfig,
+    and pure LZ4 compression via magiskboot repack. Trims unused non-EN/ZH TWRP
+    language XMLs if needed to keep payload under Qualcomm S25 ABL's 64 MiB limit.
     """
     with tempfile.TemporaryDirectory() as td:
-        folder = Path(td)
-        code = subprocess.run([magiskboot, "unpack", str(twrp_vb.resolve())], cwd=folder).returncode
-        if code not in (0, 3):
-            raise ValueError(f"magiskboot unpack failed ({code}) for {twrp_vb.name}")
-        cpios = sorted(folder.rglob("*.cpio"))
-        print(f"  [MB] unpacked cpio(s): {[str(p.relative_to(folder)) for p in cpios]}", flush=True)
-        changed = False
-        for cpio in cpios:
-            records = list(_cpio_entries(cpio.read_bytes()))
-            updates = []
-            for name, fields, data in records[:-1]:
-                base = Path(name).name
-                if (fields[1] >> 12) != 8 or not (base.startswith("fstab.") or base == "recovery.fstab"):
-                    continue
-                is_platform_fstab = base.startswith("fstab.")
+        root = Path(td)
+        stock_dir = root / "stock"
+        twrp_dir = root / "twrp"
+        stock_dir.mkdir()
+        twrp_dir.mkdir()
+
+        for label, img, folder in (("stock", stock_vb, stock_dir), ("twrp", twrp_vb, twrp_dir)):
+            code = subprocess.run([magiskboot, "unpack", str(img.resolve())], cwd=folder).returncode
+            if code not in (0, 3):
+                raise ValueError(f"magiskboot unpack failed ({code}) for {label} {img.name}")
+
+        stock_plat = stock_dir / "vendor_ramdisk" / "ramdisk.cpio"
+        stock_rec = stock_dir / "vendor_ramdisk" / "recovery.cpio"
+        twrp_rec = twrp_dir / "vendor_ramdisk" / "recovery.cpio"
+        if not (stock_plat.is_file() and stock_rec.is_file() and twrp_rec.is_file()):
+            raise ValueError(
+                f"Expected vendor_ramdisk/ramdisk.cpio + recovery.cpio; "
+                f"stock={[str(p.relative_to(stock_dir)) for p in stock_dir.rglob('*.cpio')]}, "
+                f"twrp={[str(p.relative_to(twrp_dir)) for p in twrp_dir.rglob('*.cpio')]}"
+            )
+
+        # 1. Patch stock platform fstab.* in-place (identical to Yucca-ROM builder/boot.py)
+        plat_records = list(_cpio_entries(stock_plat.read_bytes()))
+        plat_updates = []
+        for name, fields, data in plat_records[:-1]:
+            if (fields[1] >> 12) == 8 and Path(name).name.startswith("fstab."):
                 patched = _patch_fstab(
-                    data,
-                    avb=avb,
-                    decrypt=decrypt,
-                    writable=STANDALONE_VENDOR_BOOT_FSTAB_FORMATS if is_platform_fstab else None,
+                    data, avb=avb, decrypt=decrypt, writable=STANDALONE_VENDOR_BOOT_FSTAB_FORMATS
                 )
-                if patched == data:
-                    continue
-                item = folder / f"fstab-{len(updates)}"
-                item.write_bytes(patched)
-                mode = fields[1] & 0o7777
-                updates.append(f"add {mode:o} {name} {item.name}")
-                print(f"  [MB] patched {cpio.relative_to(folder)}:{name} (mode={mode:o})", flush=True)
-            if updates:
-                subprocess.run([magiskboot, "cpio", str(cpio), *updates], cwd=folder, check=True)
-                changed = True
-        if not changed:
-            shutil.copyfile(twrp_vb, out_img)
-            return
-        repacked = folder / "patched.img"
-        subprocess.run([magiskboot, "repack", str(twrp_vb.resolve()), str(repacked)], cwd=folder, check=True)
+                if patched != data:
+                    item = stock_dir / f"pfstab-{len(plat_updates)}"
+                    item.write_bytes(patched)
+                    mode = fields[1] & 0o7777
+                    plat_updates.append(f"add {mode:o} {name} {item.name}")
+                    print(f"  [MB] patched stock platform {name} (mode={mode:o})", flush=True)
+        if plat_updates:
+            subprocess.run([magiskboot, "cpio", str(stock_plat), *plat_updates], cwd=stock_dir, check=True)
+
+        # 2. Prepare TeamWin recovery.cpio: patch recovery.fstab and trim unused languages to stay < 64 MiB pure LZ4
+        shutil.copyfile(twrp_rec, stock_rec)
+        rec_records = list(_cpio_entries(stock_rec.read_bytes()))
+        rec_updates = []
+        keep_langs = {"en.xml", "zh_CN.xml", "zh_TW.xml"}
+        trimmed_langs = 0
+        for name, fields, data in rec_records[:-1]:
+            base = Path(name).name
+            if (fields[1] >> 12) == 8 and (base == "recovery.fstab" or base.startswith("fstab.")):
+                patched = _patch_fstab(data, avb=avb, decrypt=decrypt)
+                if patched != data:
+                    item = stock_dir / f"rfstab-{len(rec_updates)}"
+                    item.write_bytes(patched)
+                    mode = fields[1] & 0o7777
+                    rec_updates.append(f"add {mode:o} {name} {item.name}")
+                    print(f"  [MB] patched twrp recovery {name} (mode={mode:o})", flush=True)
+            elif (fields[1] >> 12) == 8 and "/languages/" in name and base.endswith(".xml") and base not in keep_langs:
+                rec_updates.append(f"rm {name}")
+                trimmed_langs += 1
+        if rec_updates:
+            subprocess.run([magiskboot, "cpio", str(stock_rec), *rec_updates], cwd=stock_dir, check=True)
+            print(f"  [MB] updated twrp recovery.cpio (trimmed {trimmed_langs} non-EN/ZH language XMLs)", flush=True)
+
+        # 3. Repack stock vendor_boot.img in-place with magiskboot (pure LZ4, exact stock header/dtb/bootconfig)
+        repacked = stock_dir / "patched.img"
+        subprocess.run([magiskboot, "repack", str(stock_vb.resolve()), str(repacked)], cwd=stock_dir, check=True)
+        # Measure actual payload size via unpack_bootimg
+        chk_dir = root / "chk"
+        info = subprocess.check_output(["unpack_bootimg", "--boot_img", str(repacked), "--out", str(chk_dir)], text=True)
+        ram_sz = sum(p.stat().st_size for p in chk_dir.glob("vendor_ramdisk*"))
+        dtb_sz = (chk_dir / "dtb").stat().st_size if (chk_dir / "dtb").is_file() else 0
+        payload_est = ram_sz + dtb_sz + 8192
         print(
-            f"  [MB] repacked {repacked.stat().st_size} bytes "
-            f"(orig {twrp_vb.stat().st_size} bytes)",
+            f"  [MB] repacked={repacked.stat().st_size} B, payload~={payload_est / (1 << 20):.2f} MiB "
+            f"(ramdisks={ram_sz / (1 << 20):.2f} MiB, dtb={dtb_sz / (1 << 20):.2f} MiB)",
             flush=True,
         )
-        if repacked.stat().st_size > twrp_vb.stat().st_size:
-            raise ValueError(f"Patched vendor_boot ({repacked.stat().st_size}) exceeds stock size ({twrp_vb.stat().st_size})")
+        if repacked.stat().st_size > stock_vb.stat().st_size:
+            raise ValueError(f"Repacked vendor_boot ({repacked.stat().st_size}) exceeds stock size ({stock_vb.stat().st_size})")
         shutil.copyfile(repacked, out_img)
 
 
@@ -641,16 +678,18 @@ def main():
             for series, dev, model, region, label, url, ref, sha in S25_TARGETS:
                 if target_filter and target_filter != dev:
                     continue
-                print(f"\n=== [{series}] {label} ({dev} / {model} / {region}) [magiskboot official] ===", flush=True)
+                print(f"\n=== [{series}] {label} ({dev} / {model} / {region}) [magiskboot graft] ===", flush=True)
                 twrp_vb = download_verified(url, work / f"official-{dev}.img", sha, referer=ref)
+                stock_vb = work / f"stock-{dev}-{model}-vendor_boot.img"
+                ver = stream_fus_image(model, region, "vendor_boot.img", stock_vb)
                 for variant, dec in (("Decrypted", True), ("Encrypted", False)):
-                    out_img = work / f"patched-{dev}-{variant}-vendor_boot.img"
-                    patch_official_vendor_boot_magiskboot(
-                        twrp_vb, out_img, args.magiskboot, avb=True, decrypt=dec
+                    out_img = work / f"grafted-{dev}-{variant}-vendor_boot.img"
+                    graft_vendor_boot_magiskboot(
+                        stock_vb, twrp_vb, out_img, args.magiskboot, avb=True, decrypt=dec
                     )
                     tar_out = args.out_dir / f"TWRP-{label}-{dev}-{model}-{variant}-AP-Odin.tar"
                     pack_tar(out_img, "vendor_boot.img", tar_out)
-                    print(f"  [OK] {tar_out.name} ({tar_out.stat().st_size / (1 << 20):.1f} MiB, official 3.7.1_12-3 + magiskboot fstab)", flush=True)
+                    print(f"  [OK] {tar_out.name} ({tar_out.stat().st_size / (1 << 20):.1f} MiB, base {ver.split('/')[0]} + magiskboot)", flush=True)
 
     # Write SHA256SUMS for all .tar files
     lines = []
